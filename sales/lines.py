@@ -1,13 +1,18 @@
 """What an invoice line carries beyond product, quantity and price.
 
-Two things, both on sales and purchase lines (plans/product-extra-fields.md):
+Two things on sales and purchase lines (plans/product-extra-fields.md), and a
+third on purchase lines only:
 
 - extra_fields: the answers to the product's extra fields, {"<field id>": value}
   - Urban Paints' colour code, {"3": "5674"}.
 - discount: off the line, {"type": "percentage" | "amount", "value": n}.
   Never empty or NULL: no discount is 0%, {"type": "percentage", "value": 0}.
+- tax (purchase lines): the tax the supplier's bill charges on the line,
+  {"type": "percentage" | "amount", "value": n}, 0% for none. A percentage is
+  charged on quantity x unit cost, BEFORE the line's discount - how Jotun and
+  other suppliers bill it. On top of any tax on the whole invoice.
 
-Both sit in the lines' UNIQUE keys, so two gallons in different colours, or at
+All of them sit in the lines' UNIQUE keys, so two gallons in different colours, or at
 different discounts, are two lines. That only works if equal values are equal
 byte for byte, so the server writes one canonical form and nothing else does:
 keys sorted, blanks dropped, numbers normalised. No answers are {}; no discount
@@ -37,6 +42,15 @@ def no_discount():
 
 
 NO_DISCOUNT = no_discount()
+
+
+def no_tax():
+    """A purchase line's tax when it has none: 0%, the same form as no
+    discount. A function, so each line gets its own dict."""
+    return {'type': PERCENTAGE, 'value': 0}
+
+
+NO_TAX = no_tax()
 
 
 def _number(value):
@@ -197,6 +211,44 @@ def line_total(price, quantity, net_quantity, discount):
     return gross - discount_off(discount, gross, quantity, net_quantity)
 
 
+# ── tax (purchase lines) ─────────────────────────────────────────────────────
+
+def clean_line_tax(raw):
+    """The canonical tax for a new purchase line, or a 400. Missing or blank
+    is 0%: the stored tax is never empty."""
+    if raw in (None, '', {}):
+        return no_tax()
+    if not isinstance(raw, dict):
+        raise serializers.ValidationError('A tax is {"type": "percentage" or "amount", "value": n}.')
+    kind = raw.get('type')
+    if kind not in (PERCENTAGE, AMOUNT):
+        raise serializers.ValidationError('A tax is a percentage or an amount.')
+    value = _number(raw.get('value'))
+    if value is None:
+        raise serializers.ValidationError('The tax must be a number.')
+    if value < 0:
+        raise serializers.ValidationError('The tax cannot be negative.')
+    if value == 0:
+        return no_tax()
+    if kind == PERCENTAGE and value > 100:
+        raise serializers.ValidationError('A tax cannot be more than 100%.')
+    return {'type': kind, 'value': value}
+
+
+def line_tax(price, quantity, tax):
+    """What a purchase line's tax charges. A percentage is on quantity x price
+    before the line's discount, as the supplier's bill works it out; an
+    amount is the line's tax as written on the bill."""
+    if not tax:
+        return 0.0
+    value = float(tax.get('value') or 0)
+    if tax.get('type') == PERCENTAGE:
+        return (quantity or 0) * (price or 0) * value / 100
+    if tax.get('type') == AMOUNT:
+        return value
+    return 0.0
+
+
 # ── one line as sent ─────────────────────────────────────────────────────────
 
 def clean_new_line(item, variant, side, price_key):
@@ -206,16 +258,20 @@ def clean_new_line(item, variant, side, price_key):
     gross = quantity * (_number(item.get(price_key)) or 0)
     item['extra_fields'] = clean_extra_fields(variant, item.get('extra_fields'), side)
     item['discount'] = clean_line_discount(item.get('discount'), gross)
+    if side == PURCHASE:
+        item['tax'] = clean_line_tax(item.get('tax'))
     return item
 
 
-def line_key(product_id, price, extra_fields, discount):
-    """What makes two lines the same line: the UNIQUE key, in Python."""
+def line_key(product_id, price, extra_fields, discount, tax=None):
+    """What makes two lines the same line: the UNIQUE key, in Python. A
+    purchase line's tax is part of it; a sales line has none."""
     return (
         str(product_id),
         _number(price),
         json.dumps(extra_fields or {}, sort_keys=True),
         json.dumps(discount or {}, sort_keys=True),
+        json.dumps(tax or {}, sort_keys=True),
     )
 
 
@@ -259,6 +315,8 @@ def clean_payload_lines(items, business_id, side, price_key, saved=None):
             if line is not None:
                 item['extra_fields'] = line.extra_fields or {}
                 item['discount'] = line.discount or {}
+                if side == PURCHASE:
+                    item['tax'] = line.tax or no_tax()
             else:
                 variant = variants.get(_id(item.get('product_id')))
                 if variant is None:
@@ -269,10 +327,10 @@ def clean_payload_lines(items, business_id, side, price_key, saved=None):
             raise serializers.ValidationError(f'Line {number}: {detail}')
 
         key = line_key(item.get('product_id'), item.get(price_key),
-                       item['extra_fields'], item['discount'])
+                       item['extra_fields'], item['discount'], item.get('tax'))
         if key in seen:
             raise serializers.ValidationError(
                 f'Lines {seen[key]} and {number} are the same product at the same price, with the same '
-                f'details and discount. Change the quantity on line {seen[key]} instead.')
+                f'details, discount and tax. Change the quantity on line {seen[key]} instead.')
         seen[key] = number
     return items
