@@ -10,7 +10,7 @@ from root.utils import generateTransactionId, local_date
 from root.models import Business, BusinessConfig, Customer, BaseItem, Supplier, Location, BaseQuerySet
 from audit.helpers import audited_update
 from audit.context import automatic
-from .lines import line_total as _line_total, no_discount
+from .lines import line_tax as _line_tax, line_total as _line_total, no_discount, no_tax
 
 # A database default of {} for a JSON column, for the code still live during a
 # deploy: it inserts lines without the column and would otherwise hit NOT NULL
@@ -19,6 +19,7 @@ from .lines import line_total as _line_total, no_discount
 EMPTY_JSON = models.Value({}, output_field=models.JSONField())
 # The same for a line's discount: never empty, 0% when there is none.
 NO_DISCOUNT_JSON = models.Value(no_discount(), output_field=models.JSONField())
+NO_TAX_JSON = models.Value(no_tax(), output_field=models.JSONField())
 
 
 # Create your models here.
@@ -843,10 +844,15 @@ class PurchaseInvoice(SettledInvoiceMixin, models.Model):
         actually stored. The sales twin already queries, through its
         .exclude().
         """
-        items = PurchaseInvoiceItem.objects.filter(purchase_invoice_id=self.pk)
+        items = list(PurchaseInvoiceItem.objects.filter(purchase_invoice_id=self.pk))
         # Each line after its own discount (sales/lines.py: line_total).
         subtotal = sum(item.line_total for item in items)
+        # Each line's own tax, on the line before its discount (line_tax).
+        # Not part of sub_total, so the invoice's tax below is never charged
+        # on it.
+        line_taxes = sum(item.line_tax for item in items)
 
+        # The tax on the whole invoice, on the sub_total as before.
         tax = 0
         if self.tax:
             if self.tax["type"] == "percentage":
@@ -858,7 +864,7 @@ class PurchaseInvoice(SettledInvoiceMixin, models.Model):
             else:
                 raise Exception("incorrect value")
 
-        return subtotal, subtotal + tax
+        return subtotal, subtotal + line_taxes + tax
 
     @automatic('signal:adjust_totals')
     def adjust_totals(self):
@@ -962,6 +968,16 @@ class PurchaseInvoiceItem(BaseItem):
         help_text='e.g., {"type": "percentage" or "amount", "value": 10.0}; '
                   '{"type": "percentage", "value": 0} for none'
     )
+    # The tax the supplier's bill charges on this line (sales/lines.py). A
+    # percentage is on quantity x unit cost before the discount. It adds to
+    # the invoice total and what is owed; stock cost does not include it.
+    tax = models.JSONField(
+        blank=True,
+        default=no_tax,
+        db_default=NO_TAX_JSON,
+        help_text='e.g., {"type": "percentage" or "amount", "value": 18}; '
+                  '{"type": "percentage", "value": 0} for none'
+    )
 
     objects = PurchaseInvoiceItemManager()
 
@@ -970,6 +986,11 @@ class PurchaseInvoiceItem(BaseItem):
         """What this line costs: quantity at unit cost, less its discount.
         A purchase line has no returns, so its net quantity is its quantity."""
         return _line_total(self.unit_cost, self.quantity, self.quantity, self.discount)
+
+    @property
+    def line_tax(self):
+        """What this line's own tax charges (sales/lines.py: line_tax)."""
+        return _line_tax(self.unit_cost, self.quantity, self.tax)
 
     @property
     def net_unit_cost(self):
@@ -1040,7 +1061,9 @@ class PurchaseInvoiceItem(BaseItem):
         # As on SalesInvoiceItem, with unit_cost too: the screens merge lines
         # on product and cost, and a key of product alone refused a second
         # line at another cost only when it reached the database.
-        unique_together = [('purchase_invoice', 'product', 'unit_cost', 'extra_fields', 'discount')]
+        # The line's tax too: the same product at the same cost and discount
+        # but another tax is another line (sales/lines.py).
+        unique_together = [('purchase_invoice', 'product', 'unit_cost', 'extra_fields', 'discount', 'tax')]
         # constraints = [
             
         #     models.CheckConstraint(
