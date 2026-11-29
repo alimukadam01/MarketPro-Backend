@@ -40,7 +40,7 @@ from audit.helpers import audited_bulk_create, audited_bulk_update
 from audit.recorder import batched as audit_batched
 from .stock_rule import reconcile_purchase_invoice, reconcile_sales_invoice, stock_dates
 from .lines import (
-    PURCHASE, SALE, clean_extra_fields, clean_line_discount, clean_payload_lines,
+    PURCHASE, SALE, clean_extra_fields, clean_line_discount, clean_line_tax, clean_payload_lines,
     display_extra_fields, field_labels,
 )
 
@@ -69,6 +69,11 @@ class LineDisplayMixin:
 
     def get_line_total(self, line):
         return round(line.line_total, 2)
+
+    def get_line_tax(self, line):
+        """A purchase line's own tax in rupees; only purchase serializers
+        declare the field."""
+        return round(line.line_tax, 2)
 
 
 MAX_EXTRA_CHARGES = 20
@@ -358,8 +363,10 @@ class PurchaseInvoiceItemSerializer(LineDisplayMixin, BaseItemSerializer):
     # Set when the line is created, never edited here (sales/lines.py).
     extra_fields = serializers.JSONField(read_only=True)
     discount = serializers.JSONField(read_only=True)
+    tax = serializers.JSONField(read_only=True)
     extra_fields_display = serializers.SerializerMethodField()
     line_total = serializers.SerializerMethodField()
+    line_tax = serializers.SerializerMethodField()
 
     def update(self, instance, validated_data):
 
@@ -375,6 +382,7 @@ class PurchaseInvoiceItemCreateSerializer(BaseItemSerializer):
     quantity_received = serializers.IntegerField(default=True)
     extra_fields = serializers.JSONField(required=False)
     discount = serializers.JSONField(required=False)
+    tax = serializers.JSONField(required=False)
 
     def validate(self, attrs):
         checkPurchaseInvoiceItemFields(attrs, self.context)
@@ -383,6 +391,7 @@ class PurchaseInvoiceItemCreateSerializer(BaseItemSerializer):
             attrs.get('product'), attrs.get('extra_fields'), PURCHASE)
         attrs['discount'] = clean_line_discount(
             attrs.get('discount'), (attrs.get('quantity') or 0) * (attrs.get('unit_cost') or 0))
+        attrs['tax'] = clean_line_tax(attrs.get('tax'))
         return super().validate(attrs)
 
     def create(self, validated_data):
@@ -430,15 +439,16 @@ class SimplePurchaseInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSer
     product = ProductVariantSerializer(read_only=True)
     extra_fields_display = serializers.SerializerMethodField()
     line_total = serializers.SerializerMethodField()
+    line_tax = serializers.SerializerMethodField()
 
     class Meta:
         model = PurchaseInvoiceItem
         fields = [
             'id', 'purchase_invoice', 'product', 'unit_cost', 'quantity', 'track_code',
             'notes', 'quantity_received', 'is_restocked', 'is_partially_restocked',
-            'discount', 'extra_fields', 'extra_fields_display', 'line_total',
+            'discount', 'tax', 'extra_fields', 'extra_fields_display', 'line_total', 'line_tax',
         ]
-        read_only_fields = ['discount', 'extra_fields']
+        read_only_fields = ['discount', 'tax', 'extra_fields']
 
 
 class ProjectPurchaseInvoiceLinker(serializers.ModelSerializer):
@@ -594,6 +604,7 @@ class PurchaseInvoiceAndItemsCreateSerializer(serializers.ModelSerializer):
                     unit_cost=item['unit_cost'],
                     extra_fields=item['extra_fields'],
                     discount=item['discount'],
+                    tax=item['tax'],
                 ) for item in items]
                 invoice_items = audited_bulk_create(
                     PurchaseInvoiceItem, invoice_items)
@@ -775,6 +786,7 @@ class PurchaseInvoiceAndItemsUpdateSerializer(serializers.ModelSerializer):
                 unit_cost=item['unit_cost'],
                 extra_fields=item['extra_fields'],
                 discount=item['discount'],
+                tax=item['tax'],
             )
             for item in items if item.get('id') not in saved
         ])
