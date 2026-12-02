@@ -503,7 +503,9 @@ class BacklogWorkViewSet(GenericViewSet):
                        # Kept as they were: a saved line is not edited in place.
                        'extra_fields': line.extra_fields or {},
                        'extra_fields_display': display_extra_fields(line.extra_fields, labels),
-                       'discount': line.discount or {}}
+                       'discount': line.discount or {},
+                       # A purchase line's own tax (sales/lines.py); sales lines have none.
+                       **({} if sales else {'tax': line.tax or {}})}
                       for line in lines],
             'payments': PaymentReceiptSerializer(receipts, many=True, context={'request': self.request}).data,
             'total': invoice.total,
