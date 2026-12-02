@@ -114,6 +114,13 @@ class SalesTaxIsNotIncomeTests(TaxFixture):
         self.assertEqual(figures["revenue"], 150000)
         self.assertEqual(figures["sales_tax"], 17000)
 
+    def test_sales_targets_leave_the_tax_out_too(self):
+        self.sell("T-16", tax={"value": 17, "type": "percentage"})
+        self.sell("T-17", price=50000)
+        self.assertEqual(
+            SalesInvoice.objects.revenue(self.business.id, date(2026, 5, 1), date(2026, 5, 31)),
+            150000)
+
     def test_a_cancelled_invoice_collects_no_tax(self):
         invoice = self.sell("T-12", tax={"value": 17, "type": "percentage"})
         SalesInvoice.objects.filter(pk=invoice.pk).update(status="X")

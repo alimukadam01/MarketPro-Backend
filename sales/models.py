@@ -239,8 +239,10 @@ class SalesInvoiceManager(models.Manager):
         the same rule as the khaata and profit_estimate (fix plan 1.2).
 
         Extra charges included: see the note above SalesInvoiceQuerySet.
+        Sales tax left out, as profit leaves it out (fix plan 5.1): it is
+        collected for the government, not earned. Sales targets read this.
         """
-        return (
+        sales = (
             self.get_queryset()
             .for_business(business_id)
             .exclude(status__in=self.model.CANCELLED_STATUSES + self.model.DRAFT_STATUSES)
@@ -250,8 +252,9 @@ class SalesInvoiceManager(models.Manager):
                 created_by_id=created_by_id,
                 status=status,
             )
-            .aggregate(value=Sum('total'))['value'] or 0
+            .aggregate(value=Sum('total'), tax=Sum('tax_total'))
         )
+        return (sales['value'] or 0) - (sales['tax'] or 0)
 
     def invoice_count(self, business_id, date_from, date_to,
                       customer_id=None, created_by_id=None, status=None):
