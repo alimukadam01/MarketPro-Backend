@@ -37,7 +37,7 @@ def fill_tax_total(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('sales', '0036_purchase_invoice_supplier_cascade'),
+        ('sales', '0037_purchase_line_tax'),
     ]
 
     operations = [

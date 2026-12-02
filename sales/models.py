@@ -856,6 +856,15 @@ class PurchaseInvoice(SettledInvoiceMixin, models.Model):
         actually stored. The sales twin already queries, through its
         .exclude().
         """
+        subtotal, line_taxes, tax = self.total_parts()
+        return subtotal, subtotal + line_taxes + tax
+
+    def total_parts(self):
+        """
+        (sub_total, line taxes, invoice tax) as the stored lines make them,
+        read fresh for the reason computed_totals gives. The total is their
+        sum; stock cost (sales/utils.py: stock_unit_cost) needs them apart.
+        """
         items = list(PurchaseInvoiceItem.objects.filter(purchase_invoice_id=self.pk))
         # Each line after its own discount (sales/lines.py: line_total).
         subtotal = sum(item.line_total for item in items)
@@ -876,7 +885,7 @@ class PurchaseInvoice(SettledInvoiceMixin, models.Model):
             else:
                 raise Exception("incorrect value")
 
-        return subtotal, subtotal + line_taxes + tax
+        return subtotal, line_taxes, tax
 
     @automatic('signal:adjust_totals')
     def adjust_totals(self):

@@ -384,20 +384,25 @@ def stock_unit_cost(line, invoice=None):
     """
     What one unit of this purchase line costs the business (fix plan 5.2):
     its price after its line discount (net_unit_cost, as stock has always
-    taken it) plus its share of the invoice's tax. MarketPro keeps no tax to
-    reclaim, so the tax paid on a purchase is part of the cost of the goods.
-    The tax is shared across the lines by their value after line discounts,
-    the figure it was charged on.
+    taken it), plus its own line tax, plus its share of the invoice's tax.
+    MarketPro keeps no tax to reclaim, so the tax paid on a purchase is part
+    of the cost of the goods.
+
+    A line's own tax is all its own (sales/lines.py: line_tax). Only the tax
+    on the whole invoice is shared, across the lines by their value after
+    line discounts - the sub_total it was charged on.
     """
     invoice = invoice or line.purchase_invoice
     price = float(line.net_unit_cost or 0)
-    if invoice is None or not line.quantity:
+    if not line.quantity:
         return price
-    subtotal, total = invoice.computed_totals()
-    tax = float(total or 0) - float(subtotal or 0)
-    if tax <= 0 or not subtotal:
-        return price
-    return price + tax * float(line.line_total) / float(subtotal) / line.quantity
+    cost = price + float(line.line_tax or 0) / line.quantity
+    if invoice is None:
+        return cost
+    subtotal, _, invoice_tax = invoice.total_parts()
+    if invoice_tax <= 0 or not subtotal:
+        return cost
+    return cost + float(invoice_tax) * float(line.line_total) / float(subtotal) / line.quantity
 
 
 @automatic('signal:receive_into_stock')

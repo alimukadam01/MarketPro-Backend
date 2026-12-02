@@ -122,7 +122,7 @@ class SalesTaxIsNotIncomeTests(TaxFixture):
 
     def test_the_migration_fills_old_invoices_by_the_old_rule(self):
         from importlib import import_module
-        fill = import_module("sales.migrations.0037_sales_tax_total_and_rule").fill_tax_total
+        fill = import_module("sales.migrations.0038_sales_tax_total_and_rule").fill_tax_total
         percent = self.sell("T-13", discount={"value": 10000, "type": "amount"},
                             tax={"value": 17, "type": "percentage"})
         fixed = self.sell("T-14", tax={"value": 2, "type": "amount"})
