@@ -6,6 +6,7 @@ from django.utils import timezone
 
 from root.models import Customer, Expense, Person, Supplier
 from root.utils import local_date
+from inventory.models import InventoryItem
 from sales.models import (
     PurchaseInvoice, PurchaseReceipt, SalesInvoice, SalesInvoiceItem,
     SalesReceipt
@@ -1190,16 +1191,24 @@ def profit_estimate(business_id, date_from, date_to):
 
     # Each sale at the cost saved on its line when it was sold (fix plan
     # 5.4): the product's average cost on the sale's date. A later purchase
-    # no longer reprices a past month. A line nothing has priced counts 0.
+    # no longer reprices a past month. A line with no saved cost - nothing
+    # has priced it, or the go-live command has not run yet - takes the
+    # stock row's cost today, as profit always did.
+    current_cost = dict(
+        InventoryItem.objects.filter(business_id=business_id)
+        .values_list('product_id', 'unit_cost'))
     items = (
         SalesInvoiceItem.objects
         .filter(sales_invoice__business_id=business_id,
                 sales_invoice__date_issued__date__gte=date_from,
                 sales_invoice__date_issued__date__lte=date_to)
         .exclude(sales_invoice__status__in=NOT_A_DEBT_SALES_STATUSES)
-        .only('quantity', 'returned_quantity', 'unit_cost_at_sale')
+        .only('product_id', 'quantity', 'returned_quantity', 'unit_cost_at_sale')
     )
-    cogs = sum(item.net_quantity * (item.unit_cost_at_sale or 0) for item in items)
+    cogs = sum(
+        item.net_quantity * (item.unit_cost_at_sale if item.unit_cost_at_sale is not None
+                             else current_cost.get(item.product_id) or 0)
+        for item in items)
 
     # The transaction linked to an expense owns that expense's date, because
     # Expense itself has no date field and backdating is unrestricted. Dating

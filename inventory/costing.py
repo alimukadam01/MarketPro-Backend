@@ -253,11 +253,16 @@ class _Models:
 
     def __getattr__(self, name):
         from inventory.models import InventoryCostEntry, InventoryItem
-        from sales.models import PurchaseInvoiceItem, ReturnedItem, SalesInvoiceItem
+        from sales.models import (
+            PurchaseInvoiceItem, PurchaseInvoiceItemRestock, ReturnedItem, SalesInvoiceItem,
+            SalesInvoiceItemDeduction,
+        )
         found = {
             'InventoryCostEntry': InventoryCostEntry, 'InventoryItem': InventoryItem,
-            'PurchaseInvoiceItem': PurchaseInvoiceItem, 'ReturnedItem': ReturnedItem,
-            'SalesInvoiceItem': SalesInvoiceItem,
+            'PurchaseInvoiceItem': PurchaseInvoiceItem,
+            'PurchaseInvoiceItemRestock': PurchaseInvoiceItemRestock,
+            'ReturnedItem': ReturnedItem, 'SalesInvoiceItem': SalesInvoiceItem,
+            'SalesInvoiceItemDeduction': SalesInvoiceItemDeduction,
         }[name]
         setattr(self, name, found)
         return found
@@ -374,24 +379,40 @@ def first_movement(M, item):
 GO_LIVE_REFERENCE = 'Cost before 5.4'
 
 
-def go_live_reverse(M):
+def go_live_reverse(M, business_id=None):
     """Put back each stock row's cost from before go-live and forget the
     history and the sale costs."""
-    for opening in M.InventoryCostEntry.objects.filter(
-            entry_type='opening', reference=GO_LIVE_REFERENCE):
+    entries = M.InventoryCostEntry.objects.all()
+    lines = M.SalesInvoiceItem.objects.exclude(unit_cost_at_sale=None)
+    if business_id:
+        entries = entries.filter(business_id=business_id)
+        lines = lines.filter(sales_invoice__business_id=business_id)
+    for opening in entries.filter(entry_type='opening', reference=GO_LIVE_REFERENCE):
         M.InventoryItem.objects.filter(pk=opening.inventory_item_id).update(unit_cost=opening.unit_cost)
-    M.InventoryCostEntry.objects.all().delete()
-    M.SalesInvoiceItem.objects.exclude(unit_cost_at_sale=None).update(unit_cost_at_sale=None)
+    entries.delete()
+    lines.update(unit_cost_at_sale=None)
 
 
-def go_live(M):
+def go_live(M, business_id=None):
     """
     Once, at deploy: every stock row gets an opening at its cost today (dated
     at its first movement, so only stock no purchase explains takes it) and
     its last stock count, then its history is built and its sale lines costed.
+
+    Run by the local command `costing_go_live` (dry run first), straight after
+    the deploy's migrations and before the site is back - not by a migration,
+    as the owner decided. `M` is the live models (costing.LIVE).
     """
-    for item in M.InventoryItem.objects.all().order_by('pk'):
-        if M.InventoryCostEntry.objects.filter(inventory_item_id=item.pk).exists():
+    items = M.InventoryItem.objects.all().order_by('pk')
+    if business_id:
+        items = items.filter(business_id=business_id)
+    for item in items:
+        # Once per stock row: its go-live opening says it has been done. A
+        # row already rebuilt by an invoice saved since the deploy has no
+        # opening yet, so it is still done here.
+        if M.InventoryCostEntry.objects.filter(
+                inventory_item_id=item.pk, entry_type='opening',
+                reference=GO_LIVE_REFERENCE).exists():
             continue
         # Kept for every row, cost or not: it is also how the migration's
         # reverse puts the old cost back.

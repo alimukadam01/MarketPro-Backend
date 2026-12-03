@@ -281,6 +281,38 @@ class GoLiveTests(CostFixture):
         self.assertTrue(InventoryCostEntry.objects.filter(
             inventory_item=item, entry_type="opening", unit_cost=55).exists())
 
+    def test_a_counted_row_keeps_its_count_and_worked_back_quantity(self):
+        """The count found 20 on 1 Feb; 5 sold after it moved stock to 15."""
+        self.buy("2026-01-10", 10, 100)
+        self.edit_item(quantity=20, stock_counted_at="2026-02-01")
+        self.sell("2026-03-10", 5)
+        InventoryCostEntry.objects.all().delete()
+
+        go_live(LIVE)
+        count = InventoryCostEntry.objects.get(entry_type="count")
+        self.assertEqual((count.quantity, count.effective_date), (20, date(2026, 2, 1)))
+        self.assertEqual(self.stock().quantity, 15)
+        self.assertEqual(self.stock().unit_cost, 100)
+
+    def test_running_it_twice_changes_nothing(self):
+        self.buy("2026-01-10", 10, 100)
+        InventoryCostEntry.objects.all().delete()
+        go_live(LIVE)
+        rows = InventoryCostEntry.objects.count()
+        go_live(LIVE)
+        self.assertEqual(InventoryCostEntry.objects.count(), rows)
+
+    def test_undo_puts_the_old_cost_back(self):
+        from .costing import go_live_reverse
+        self.buy("2026-01-10", 10, 100)
+        self.buy("2026-02-10", 10, 200)
+        InventoryCostEntry.objects.all().delete()
+        InventoryItem.objects.filter(product=self.tin).update(unit_cost=200)
+        go_live(LIVE)
+        go_live_reverse(LIVE)
+        self.assertEqual(self.stock().unit_cost, 200)
+        self.assertFalse(InventoryCostEntry.objects.exists())
+
     def test_purchases_on_file_rebuild_the_cost(self):
         self.buy("2026-01-10", 10, 100)
         self.buy("2026-02-10", 10, 200)
