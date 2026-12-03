@@ -4,7 +4,6 @@ from datetime import date as date_cls, timedelta
 from django.db.models import F, Q, Sum
 from django.utils import timezone
 
-from inventory.models import InventoryItem
 from root.models import Customer, Expense, Person, Supplier
 from root.utils import local_date
 from sales.models import (
@@ -1189,22 +1188,18 @@ def profit_estimate(business_id, date_from, date_to):
     sales_tax = sales['tax'] or 0
     revenue = (sales['total'] or 0) - sales_tax
 
-    cost_map = {
-        item['product_id']: item['unit_cost'] or 0
-        for item in InventoryItem.objects
-        .filter(business_id=business_id)
-        .values('product_id', 'unit_cost')
-    }
-
+    # Each sale at the cost saved on its line when it was sold (fix plan
+    # 5.4): the product's average cost on the sale's date. A later purchase
+    # no longer reprices a past month. A line nothing has priced counts 0.
     items = (
         SalesInvoiceItem.objects
         .filter(sales_invoice__business_id=business_id,
                 sales_invoice__date_issued__date__gte=date_from,
                 sales_invoice__date_issued__date__lte=date_to)
         .exclude(sales_invoice__status__in=NOT_A_DEBT_SALES_STATUSES)
+        .only('quantity', 'returned_quantity', 'unit_cost_at_sale')
     )
-    cogs = sum(item.net_quantity * cost_map.get(item.product_id, 0)
-               for item in items)
+    cogs = sum(item.net_quantity * (item.unit_cost_at_sale or 0) for item in items)
 
     # The transaction linked to an expense owns that expense's date, because
     # Expense itself has no date field and backdating is unrestricted. Dating
@@ -1230,7 +1225,7 @@ def profit_estimate(business_id, date_from, date_to):
     # note to a customer gives back revenue and a debit note adds to it. A
     # supplier's credit note (a target rebate) is money the business keeps, so
     # it adds to profit on its own line rather than through COGS, which is
-    # read from current unit costs; a supplier's debit note takes it away.
+    # read from each sale's saved cost; a supplier's debit note takes it away.
     revenue += (by_type.get('customer_debit_note', 0)
                 - by_type.get('customer_credit_note', 0))
     supplier_credits = (by_type.get('supplier_credit_note', 0)

@@ -88,12 +88,13 @@ MASKED_AMOUNT_FIELDS = {
     "root.Expense": ("amount",),
 
     "sales.SalesInvoice": ("sub_total", "total"),
-    "sales.SalesInvoiceItem": ("unit_price",),
+    "sales.SalesInvoiceItem": ("unit_price", "unit_cost_at_sale"),
     "sales.PurchaseInvoice": ("sub_total", "total"),
     "sales.PurchaseInvoiceItem": ("unit_cost",),
     "sales.PurchaseQuotationItem": ("unit_price",),
     "inventory.Inventory": ("net_inventory_value", "total_value_reserved"),
     "inventory.InventoryItem": ("unit_cost", "unit_price"),
+    "inventory.InventoryCostEntry": ("unit_cost", "previous_cost", "average_after"),
     "targets.Target": ("target_value",),
     "targets.ManualDataPoint": ("value",),
 }

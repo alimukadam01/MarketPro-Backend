@@ -123,13 +123,17 @@ class InventoryItem(BaseItem):
     def apply_restock_delta(self, is_sold, delta: int, last_transaction: str, amount=None):
         """
         Applies a restock delta to this inventory row.
+
+        Quantity only. The cost is the weighted average of the cost history
+        (inventory/costing.py), rebuilt after the invoice is saved - a
+        purchase no longer reprices the stock already on hand. `amount` is
+        kept for the callers and ignored.
         """
         if not is_sold:
             self.quantity += delta
             self.quantity_on_hand += delta
-            self.unit_cost = amount
             self.last_transaction = last_transaction
-            self.save(update_fields=['quantity', 'quantity_on_hand', 'unit_cost', 'last_transaction'])
+            self.save(update_fields=['quantity', 'quantity_on_hand', 'last_transaction'])
     
         else:
             self.quantity -= delta
@@ -141,9 +145,50 @@ class InventoryItem(BaseItem):
         unique_together = [('inventory', 'product')]
 
 
-class InventoryItemHistory(InventoryItem):
-    version_no = models.IntegerField()
-    item = models.ForeignKey(InventoryItem, models.CASCADE, related_name='history')
-    effective_at = models.DateTimeField(auto_now=True)
-    changed_by = models.ForeignKey(settings.AUTH_USER_MODEL, models.CASCADE)
-    change_reason = models.TextField(null=True, blank=True)
+class InventoryCostEntry(models.Model):
+    """
+    One row of a stock row's cost history (inventory/costing.py).
+
+    opening, count and edit rows are what a person did and are kept; their
+    quantity_after and average_after are refreshed on every rebuild.
+    purchase, return and sale rows are derived from the invoices and written
+    again on every rebuild. Nothing else writes this table.
+    """
+    TYPE_CHOICES = [
+        ('opening', 'Opening'),
+        ('purchase', 'Bought'),
+        ('return', 'Returned to stock'),
+        ('sale', 'Sold'),
+        ('count', 'Stock count'),
+        ('edit', 'Cost edited'),
+    ]
+
+    business = models.ForeignKey(Business, models.CASCADE)
+    inventory_item = models.ForeignKey(InventoryItem, models.CASCADE, related_name='cost_history')
+    entry_type = models.CharField(max_length=16, choices=TYPE_CHOICES)
+    effective_date = models.DateField()
+    # Units in (+) or out (-); for a count, the figure counted.
+    quantity = models.IntegerField(default=0)
+    # A purchase's cost a unit (tax in), a sale's saved cost, an edit's or an
+    # opening's typed cost.
+    unit_cost = models.FloatField(null=True, blank=True)
+    # The cost before an edit, to show "1,260 -> 1,240".
+    previous_cost = models.FloatField(null=True, blank=True)
+    quantity_after = models.IntegerField(default=0)
+    average_after = models.FloatField(null=True, blank=True)
+    purchase_invoice_item = models.ForeignKey(
+        'sales.PurchaseInvoiceItem', models.SET_NULL, null=True, blank=True, related_name='+')
+    sales_invoice_item = models.ForeignKey(
+        'sales.SalesInvoiceItem', models.SET_NULL, null=True, blank=True, related_name='+')
+    # The invoice number, kept when the invoice is gone.
+    reference = models.CharField(max_length=256, blank=True, default='')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['effective_date', 'id']
+        indexes = [models.Index(fields=['inventory_item', 'effective_date'])]
+
+    def __str__(self):
+        return f"{self.inventory_item_id} {self.effective_date} {self.entry_type}"

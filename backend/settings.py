@@ -71,6 +71,9 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     # A clean audit context per request (audit/context.py).
     'audit.middleware.AuditContextMiddleware',
+    # Rebuilds the cost history of the products a request touched, once,
+    # after the view (fix plan 5.4, inventory/costing.py).
+    'inventory.costing.CostRebuildMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',

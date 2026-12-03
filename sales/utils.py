@@ -446,6 +446,11 @@ def take_back_from_stock(line, units, product_id=None):
     Capped at what the ledger shows. `product_id` names the product the units
     went in as, when the line has since been changed to another.
     """
+    if product_id and product_id != line.product_id:
+        # Stocked as another product: that product's cost history loses
+        # this purchase (fix plan 5.4).
+        from inventory.costing import costs_changed
+        costs_changed(line.business_id, [product_id])
     units = min(units, units_in_stock(line))
     if units <= 0:
         return
