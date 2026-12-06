@@ -66,6 +66,7 @@ from .serializers import (
     InvoiceImageSerializer
 )
 from audit.helpers import audited_update
+from inventory.costing import sales_invoice_changed
 from .stock_rule import return_applies
 
 # Create your views here.
@@ -922,6 +923,8 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
                 restockOnCancel(invoice)
                 invoice.status = 'X'
                 audited_update(SalesInvoice.objects.filter(pk=invoice.pk), status='X')
+                # A cancelled sale has no cost (fix plan 5.4).
+                sales_invoice_changed(invoice)
                 # A cancelled sale paid out no charges: their expenses go too.
                 sync_charge_expenses(invoice)
 
@@ -956,6 +959,7 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
                 # treating it as sticky and can derive from the lines again.
                 invoice.status = 'D'
                 audited_update(SalesInvoice.objects.filter(pk=invoice.pk), status='D')
+                sales_invoice_changed(invoice)
                 invoice.recalculate_status()
                 updateInventoryOnSale(invoice)
                 # And the charge expenses come back, if it has been paid.

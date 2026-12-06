@@ -7,6 +7,7 @@ from .utils import (
     deleting_with_invoice, sync_charge_expenses, restock_purchase,
 )
 from audit.context import automatic
+from inventory.costing import costs_changed, purchase_invoice_changed, sales_invoice_changed
 
 
 # Written by stock processing alone. A line's money (quantity, price,
@@ -49,6 +50,35 @@ def updateInventoryOnPurchase(sender, instance: PurchaseInvoice, **kwargs):
     # Moved to sales/utils.py, which reads the lines fresh and cannot re-enter
     # itself - see restock_purchase.
     restock_purchase(instance)
+    # Its date, status or lines may have moved the cost (fix plan 5.4).
+    purchase_invoice_changed(instance)
+
+
+### the cost of what was sold and bought (fix plan 5.4, inventory/costing.py)
+# Every change to an invoice ends in its save (adjust_totals saves both
+# kinds), and every line taken off sends post_delete, so between them these
+# see every product whose cost history may have moved. The rebuild runs once,
+# after the request (CostRebuildMiddleware).
+@receiver(post_save, sender=SalesInvoice)
+def costs_after_sales_invoice(sender, instance, **kwargs):
+    sales_invoice_changed(instance)
+
+
+@receiver(post_save, sender=SalesInvoiceItem)
+@receiver(post_delete, sender=SalesInvoiceItem)
+@receiver(post_save, sender=PurchaseInvoiceItem)
+@receiver(post_delete, sender=PurchaseInvoiceItem)
+def costs_after_line(sender, instance, **kwargs):
+    costs_changed(instance.business_id, [instance.product_id])
+
+
+@receiver(post_save, sender=ReturnedItem)
+@receiver(post_delete, sender=ReturnedItem)
+def costs_after_return(sender, instance, **kwargs):
+    line = SalesInvoiceItem.objects.filter(pk=instance.invoice_item_id).only(
+        'business_id', 'product_id').first()
+    if line:
+        costs_changed(line.business_id, [line.product_id])
 
 
 ### update invoice totals

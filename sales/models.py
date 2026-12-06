@@ -439,6 +439,9 @@ class SalesInvoice(SettledInvoiceMixin, models.Model):
             return False
         self.status = new_status
         audited_update(SalesInvoice.objects.filter(pk=self.pk), status=new_status)
+        # A draft that became a sale now takes a cost, and back (5.4).
+        from inventory.costing import sales_invoice_changed
+        sales_invoice_changed(self)
         return True
 
     def __str__(self):
@@ -604,6 +607,12 @@ class SalesInvoiceItem(BaseItem):
         SalesInvoice, models.CASCADE, related_name='invoice_items'
     )
     unit_price = models.FloatField(null=True, blank=True)
+    # What one unit cost the business on the sale's date: the product's
+    # weighted-average cost then (fix plan 5.4, inventory/costing.py). Profit
+    # reads it, so a later purchase never reprices a past sale. Set by the
+    # cost rebuild only; None on a draft or cancelled invoice, and for a
+    # product nothing has priced.
+    unit_cost_at_sale = models.FloatField(null=True, blank=True)
     # Off this line: {"type": "percentage" | "amount", "value": n}, an amount
     # being off the whole line. Canonical (sales/lines.py), and 0% - never
     # empty or NULL - for none, because it is part of the UNIQUE key below: the same

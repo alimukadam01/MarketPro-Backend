@@ -11,10 +11,32 @@ from root.utils import get_active_business
 from root.models import BaseQuerySet, ProductVariant
 from sales.stock_rule import movements_after as stock_movements_after
 from .filters import InventoryItemFilter
-from .models import Inventory, InventoryItem
+from .costing import SAME_DAY_ORDER as COST_ORDER
+from .models import Inventory, InventoryCostEntry, InventoryItem
 from .serializers import AvailableProductSerializer, InventoryItemCreateSerializer, InventoryItemSerializer, InventoryItemUpdateSerializer, InventorySerializer
 
 # Create your views here.
+
+def cost_entry_row(entry):
+    """One cost history row for the screen. The invoice ids let the screen
+    link to the invoice; the reference keeps its number once it is gone."""
+    user = entry.created_by
+    return {
+        'id': entry.id,
+        'date': entry.effective_date.isoformat(),
+        'type': entry.entry_type,
+        'label': entry.get_entry_type_display(),
+        'quantity': entry.quantity,
+        'unit_cost': entry.unit_cost,
+        'previous_cost': entry.previous_cost,
+        'quantity_after': entry.quantity_after,
+        'average_after': entry.average_after,
+        'reference': entry.reference,
+        'purchase_invoice': getattr(entry.purchase_invoice_item, 'purchase_invoice_id', None),
+        'sales_invoice': getattr(entry.sales_invoice_item, 'sales_invoice_id', None),
+        'by': (user.get_full_name() or user.username) if user else None,
+    }
+
 
 class InventoryViewSet(ModelViewSet):
 
@@ -118,6 +140,47 @@ class InventoryItemsViewSet(ModelViewSet):
             moved = stock_movements_after(
                 business.id, item.product_id, day, counted=item.stock_counted_at)
             return Response({'date': day.isoformat(), **moved}, status=status.HTTP_200_OK)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(['GET'], detail=True, url_path='cost-history', url_name='cost-history')
+    def cost_history(self, request, inventory_pk=None, pk=None):
+        """
+        The stock row's cost history, newest first (fix plan 5.4,
+        inventory/costing.py). Accounting data: invisible without accounting
+        access. ?offset= and ?limit= (default 50, at most 200) page it.
+        """
+        from accounts.utils import has_accounting_access
+        business = get_active_business(request)
+        if not business:
+            return Response({'detail': 'No active business exists. Please contact admin.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not has_accounting_access(request, business):
+            return Response({'detail': 'You do not have access to accounting.'},
+                            status=status.HTTP_403_FORBIDDEN)
+        try:
+            item = self.get_object()
+            try:
+                offset = max(int(request.query_params.get('offset', 0)), 0)
+                limit = min(max(int(request.query_params.get('limit', 50)), 1), 200)
+            except ValueError:
+                return Response({'detail': 'Bad Request.'}, status=status.HTTP_400_BAD_REQUEST)
+            entries = (
+                InventoryCostEntry.objects.filter(inventory_item=item)
+                .select_related('created_by', 'purchase_invoice_item', 'sales_invoice_item')
+                .order_by('-effective_date', '-id')
+            )
+            # Same day, newest first: the reverse of the walk's order.
+            rows = sorted(entries, key=lambda e: (e.effective_date, COST_ORDER[e.entry_type], e.id),
+                          reverse=True)
+            page = rows[offset:offset + limit]
+            return Response({
+                'count': len(rows),
+                'average_cost': item.unit_cost,
+                'results': [cost_entry_row(e) for e in page],
+            }, status=status.HTTP_200_OK)
         except Exception as error:
             print(error)
             return Response({'detail': 'Internal Server Error.'},
