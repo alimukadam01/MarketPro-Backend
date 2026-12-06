@@ -9,7 +9,8 @@ otherwise do.
 
   sales line     dated by its invoice's date_issued
   purchase line  by the delivery date, else the invoice's date_issued
-  return         by the day it was recorded (a ReturnedItem has no date)
+  return         by its return date (fix plan 6; for a return saved before
+                 the release, the day it was recorded)
 
 A line held back by the count is marked done (is_deducted / is_restocked)
 with `stock_skipped` set and nothing in its ledger, so the existing guards
@@ -68,10 +69,10 @@ def stock_applies(line, counted=_UNREAD):
 
 def return_applies(returned):
     """Whether a return to inventory should add stock: after the count of its
-    product, judged by the day it was recorded."""
-    line = returned.invoice_item
-    counted = counted_at(line.business_id, line.product_id)
-    return counted is None or local_date(returned.created_at) > counted
+    product, judged by its return date (owner, 4 Dec), as sales and purchases
+    are judged by theirs."""
+    counted = counted_at(returned.business_id, returned.product_id)
+    return counted is None or returned.return_date > counted
 
 
 def movements_after(business_id, product_id, day, counted=None):
@@ -121,9 +122,7 @@ def movements_after(business_id, product_id, day, counted=None):
     returned = (
         ReturnedItem.objects
         .filter(business_id=business_id, return_type='to_inventory',
-                invoice_item__product_id=product_id)
-        .annotate(line_day=TruncDate('created_at'))
-        .filter(line_day__gt=returned_after)
+                product_id=product_id, return_date__gt=returned_after)
         .aggregate(total=Sum('quantity'))['total'] or 0
     )
     return {

@@ -167,6 +167,10 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
                     counted=self.instance.stock_counted_at)
                 values['quantity'] += moved['net']
             derive_on_hand(values, self.instance.quantity_reserved)
+            # The figure counted, before anything carried forward: the cost
+            # history sets the quantity to it on the count's date and walks
+            # the later movements itself (fix plan 5.4).
+            self.instance._counted_figure = self.validated_data['quantity']
 
         for attr, value in values.items():
             setattr(self.instance, attr, value)

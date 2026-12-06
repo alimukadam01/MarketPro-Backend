@@ -27,7 +27,7 @@ from .filters import (
     PurchaseInvoiceFilter, PurchaseQuotationFilter, ReturnedItemFilter, SalesInvoiceFilter,
 )
 from .models import InvoiceImage, PurchaseInvoice, PurchaseInvoiceItem, PurchaseQuotation, PurchaseQuotationItem, PurchaseReceipt, ReturnedItem, SalesInvoice, SalesInvoiceItem, SalesReceipt
-from .utils import build_whatsapp_payload, invoice_room, overpaid_by, restockOnCancel, sync_charge_expenses, updateInventoryOnSale
+from .utils import build_whatsapp_payload, invoice_room, overpaid_by, restockOnCancel, returns_follow_customer, sync_charge_expenses, updateInventoryOnSale
 from .serializers import (
     PaymentReceiptSerializer,
     PurchaseInvoiceAndItemsCreateSerializer,
@@ -66,6 +66,7 @@ from .serializers import (
     InvoiceImageSerializer
 )
 from audit.helpers import audited_update
+from inventory.costing import sales_invoice_changed
 from .stock_rule import return_applies
 
 # Create your views here.
@@ -680,7 +681,9 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
         queryset = by_date_then_number(SalesInvoice.objects.filter(
             business_id=business.id
         ).select_related('customer__person__city').prefetch_related(
-            'payment_receipts__transaction_record', 'invoice_items', 'projects'
+            # A line's returns give its units not yet returned (fix plan 6.3).
+            'payment_receipts__transaction_record', 'invoice_items',
+            'invoice_items__returns', 'projects'
         ))
         if self.action == 'retrieve':
             # The detail lists every line with its product, the product's unit
@@ -922,6 +925,8 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
                 restockOnCancel(invoice)
                 invoice.status = 'X'
                 audited_update(SalesInvoice.objects.filter(pk=invoice.pk), status='X')
+                # A cancelled sale has no cost (fix plan 5.4).
+                sales_invoice_changed(invoice)
                 # A cancelled sale paid out no charges: their expenses go too.
                 sync_charge_expenses(invoice)
 
@@ -956,6 +961,7 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
                 # treating it as sticky and can derive from the lines again.
                 invoice.status = 'D'
                 audited_update(SalesInvoice.objects.filter(pk=invoice.pk), status='D')
+                sales_invoice_changed(invoice)
                 invoice.recalculate_status()
                 updateInventoryOnSale(invoice)
                 # And the charge expenses come back, if it has been paid.
@@ -999,6 +1005,9 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
                 # to be here to dodge a post_save receiver that ran a stock
                 # deduction pass on any invoice save; that receiver is gone.
                 audited_update(SalesInvoice.objects.filter(pk=invoice.pk), customer=customer)
+                invoice.refresh_from_db()
+                # Its returns credit the new customer's khaata (fix plan 6.1).
+                returns_follow_customer(invoice)
 
             invoice.refresh_from_db()
 
@@ -1036,7 +1045,8 @@ class SalesInvoiceItemViewSet(ModelViewSet):
         return (SalesInvoiceItem.objects
                 .filter(business_id=business.id, sales_invoice_id=self.kwargs['sales_invoice_pk'])
                 .select_related('product__base__unit')
-                .prefetch_related('product__base__variants', 'product__base__field_links__field'))
+                .prefetch_related('product__base__variants', 'product__base__field_links__field',
+                                  'returns'))
 
     def get_serializer_class(self):
         method = self.request.method
@@ -1075,13 +1085,21 @@ class SalesInvoiceItemViewSet(ModelViewSet):
                     'detail': 'No active business exists. Please contact admin.'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            serializer = ReturnedItemCreateUpdateSerializer(data=request.data, context={
+            # The line of THIS invoice (the queryset is the invoice's lines).
+            line = self.get_object()
+            # The popup has no cash back (fix plan 6.3): only the Create form.
+            data = {key: value for key, value in request.data.items()
+                    if key in ('quantity', 'return_date', 'reason', 'is_damaged')}
+            serializer = ReturnedItemCreateUpdateSerializer(data=data, context={
                 'business_id': business.id,
-                'invoice_item_id': self.kwargs['pk']
+                'invoice_item_id': line.pk,
+                'request': request,
             })
+            # Outside the try: a refused return is a 400 that says why, not a
+            # 500.
+            serializer.is_valid(raise_exception=True)
 
             try:
-                serializer.is_valid(raise_exception=True)
                 returned_item = serializer.save()
 
                 if not returned_item:
@@ -1328,8 +1346,11 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
 
     filter_backends = [SearchFilter, DjangoFilterBackend]
     filterset_class = ReturnedItemFilter
+    # By the return's own product and customer, so returns with no invoice
+    # are found too (fix plan 6.2).
     search_fields = [
-        'id', 'invoice_item__sales_invoice__id', 'invoice_item__product__name', 'invoice_item__product__base__name'
+        'id', 'invoice_item__sales_invoice__id', 'invoice_item__sales_invoice__invoice_number',
+        'product__name', 'product__base__name', 'customer__person__name', 'reason',
     ]
 
     def get_queryset(self):
@@ -1337,11 +1358,18 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
         if not business:
             return []
 
-        return ReturnedItem.objects.filter(business_id=business.id).order_by('-created_at')
+        return (ReturnedItem.objects.filter(business_id=business.id)
+                .select_related('product__base__unit', 'customer__person', 'money_entry',
+                                'invoice_item__sales_invoice__customer__person',
+                                'invoice_item__product__base__unit')
+                .prefetch_related('invoice_item__returns', 'product__base__variants',
+                                  'product__base__field_links__field',
+                                  'invoice_item__product__base__variants',
+                                  'invoice_item__product__base__field_links__field')
+                .order_by('-return_date', '-id'))
 
-    # A return has no date of its own, so the period goes by when it was
-    # recorded.
-    period_lookup = 'created_at__date'
+    # The month a return happened (fix plan 6.1): its return date.
+    period_lookup = 'return_date'
 
     @action(['GET'], detail=False, url_path='summary', url_name='summary')
     def summary(self, request):
@@ -1371,7 +1399,8 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
         if not business:
             return {}
         return {
-            'business_id': business.id
+            'business_id': business.id,
+            'request': self.request,
         }
 
     @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
@@ -1383,7 +1412,9 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            ReturnedItem.objects.filter(id__in=returned_item_ids).delete()
+            # Only the active business's returns. Each one's cash goes with it
+            # (sales.signals.deleteReturnMoneyEntry).
+            self.get_queryset().filter(id__in=returned_item_ids).delete()
             return Response({
                 'detail': 'Success.'
             }, status=status.HTTP_200_OK)
@@ -1404,14 +1435,24 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
                     "detail": "Item already returned"
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            instance.return_type = 'to_invoice'
-
             invoice_item: SalesInvoiceItem = instance.invoice_item
-            invoice_item.returned_quantity -= instance.quantity
+            if invoice_item is None:
+                return Response({
+                    "detail": "This return has no invoice to add it back to."
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            instance.return_type = 'to_invoice'
 
             with transaction.atomic():
                 instance.save()
-                invoice_item.save(update_fields=['returned_quantity'])
+                if instance.lowers_invoice:
+                    # The old rule: the invoice total rises again.
+                    invoice_item.returned_quantity -= instance.quantity
+                    invoice_item.save(update_fields=['returned_quantity'])
+                # A newer return just stops counting (owner, 4 Dec): its khaata
+                # Credit and its revenue drop out, and its units can be
+                # returned again. The invoice total never moved. Any cash given
+                # back stays, as money that moved.
 
             return Response({
                 "detail": "OK"
@@ -1441,8 +1482,12 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
                 instance.save()
                 return Response({"detail": "OK"}, status=status.HTTP_200_OK)
 
-            inventory_item = InventoryItem.objects.get(
-                product=instance.invoice_item.product)
+            inventory_item = InventoryItem.objects.filter(
+                business_id=instance.business_id, product_id=instance.product_id).first()
+            if inventory_item is None:
+                return Response({
+                    "detail": "This product has no stock row to restock."
+                }, status=status.HTTP_400_BAD_REQUEST)
             inventory_item.quantity += instance.quantity
             inventory_item.quantity_on_hand += instance.quantity
 

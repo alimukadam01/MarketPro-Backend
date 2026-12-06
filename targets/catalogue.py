@@ -58,9 +58,9 @@ def _catalogue():
             # Invoices only. Credit and debit notes are not attached to an
             # invoice, so they could only be counted on their own date - a
             # note for September's sale would move October's figure.
-            returns_treatment='Cancelled invoices are always excluded. Drafts '
-                              'are counted, as they are on the Sales page. '
-                              'Credit and debit notes are not counted.',
+            returns_treatment='Cancelled invoices and drafts are always '
+                              'excluded. Sales tax is not counted, as in '
+                              'profit. Credit and debit notes are not counted.',
         ),
         DataPointSpec(
             code='sales_invoice_count',
