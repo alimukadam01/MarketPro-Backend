@@ -42,7 +42,7 @@ from django.utils import timezone
 
 from root.models import Customer, Supplier
 from root.utils import local_date
-from sales.models import PurchaseInvoice, SalesInvoice
+from sales.models import PurchaseInvoice, ReturnedItem, SalesInvoice
 
 from .models import OpeningNet, PartyOpeningBalance, PartyPayment, Transaction
 
@@ -94,7 +94,39 @@ LABELS = {
     'loan_received': 'Loan received',
     'loan_repayment': 'Loan repaid',
     'set_off': 'Set-off',
+    'sales_return': 'Sales return',
 }
+
+
+def sales_returns(business_id, customer_ids=None):
+    """
+    The counting sales returns on these customers' khaatas (fix plan 6.1),
+    in one query: ({invoice_id: value}, [Entry]).
+
+    A return from an invoice pays that invoice first, like a payment that
+    names it (owner, 4 Dec), so its value is added to what the invoice has
+    been paid; anything past the invoice's total becomes an overpayment
+    credit like any other. A return with a customer and no invoice has no
+    invoice of its own, so it is pool credit on its return date, as a credit
+    note is.
+    """
+    rows = (ReturnedItem.objects.counting().with_value()
+            .filter(business_id=business_id, customer_id__isnull=False))
+    if customer_ids is not None:
+        rows = rows.filter(customer_id__in=list(customer_ids))
+    by_invoice, loose = defaultdict(float), []
+    for row in rows.values('id', 'customer_id', 'invoice_item__sales_invoice_id',
+                           'amount', 'return_date', 'created_at'):
+        value = float(row['amount'] or 0)
+        invoice_id = row['invoice_item__sales_invoice_id']
+        if invoice_id is not None:
+            by_invoice[invoice_id] += value
+        elif value > EPSILON:
+            loose.append((row['customer_id'], Entry(
+                kind='sales_return', id=row['id'], label=LABELS['sales_return'],
+                date=row['return_date'], amount=value, reference=f"Return #{row['id']}",
+                seq=row['created_at'].isoformat() if row['created_at'] else '')))
+    return by_invoice, loose
 
 
 def not_a_debt_statuses(invoice_model):
@@ -290,13 +322,16 @@ def settle_parties(business_id, party_kind, party_ids=None,
         .filter(**scope)
         .prefetch_related('payment_receipts__transaction_record')
     )
+    returned, loose_returns = (
+        sales_returns(business_id, party_ids) if party_kind == 'customer' else ({}, []))
     for invoice in invoices:
         # A draft or cancelled invoice is not a debt. Money already received
         # against one is still the party's money, though - the balance formula
         # counts every cleared receipt - so it stays on the khaata as credit.
         billed = 0.0 if invoice.status in excluded else float(invoice.total or 0)
         paid = invoice.receipts_live if include_pending else invoice.receipts_paid
-        unpaid = billed - float(paid or 0)
+        # Its returns pay it off after its own payments (fix plan 6.1).
+        unpaid = billed - float(paid or 0) - returned.get(invoice.id, 0.0)
         if abs(unpaid) <= EPSILON:
             continue
         issued = (local_date(invoice.date_issued)
@@ -324,6 +359,8 @@ def settle_parties(business_id, party_kind, party_ids=None,
     # and it comes from the same query (the person's role on this side).
     _add_money_rows(business_id, party_kind, include_pending, get,
                     role_ids=party_ids)
+    for customer_id, entry in loose_returns:
+        get(customer_id).credits.append(entry)
 
     for settlement in result.values():
         _match(settlement)
@@ -557,6 +594,13 @@ def attach_settlement(invoices, include_pending=False):
             party_id, []).append(invoice)
 
     for (business_id, kind), by_party in groups.items():
+        if kind == 'customer':
+            # What the page's invoices' returns pay off on them, in one query,
+            # so returns_credited reads no further for any of them.
+            returned, _ = sales_returns(business_id, list(by_party))
+            for party_invoices in by_party.values():
+                for invoice in party_invoices:
+                    invoice._returns_credited = returned.get(invoice.id, 0.0)
         settled = settle_parties(business_id, kind, list(by_party),
                                  include_pending=include_pending)
         for party_id, party_invoices in by_party.items():

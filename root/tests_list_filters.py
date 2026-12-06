@@ -158,9 +158,13 @@ class ReturnedItemFilterTests(ListFilterTests):
                                                product=self.white, quantity=2, unit_price=50)
         other_item = SalesInvoiceItem.objects.create(business=self.business, sales_invoice=other,
                                                      product=self.grey, quantity=2, unit_price=50)
+        # A return carries its product and customer (fix plan 6: the API sets
+        # them, and migration 0040 filled them in on older returns).
         mine = ReturnedItem.objects.create(business=self.business, invoice_item=item, quantity=1,
+                                           product=self.white, customer=self.ali_1,
                                            return_type="to_inventory", is_damaged=True)
         ReturnedItem.objects.create(business=self.business, invoice_item=other_item, quantity=1,
+                                    product=self.grey, customer=self.ali_2,
                                     return_type="to_invoice")
         self.assertEqual(self.ids("/returned-items/", invoice_number="7731"), {mine.id})
         self.assertEqual(self.ids("/returned-items/", product=self.paint.id), {mine.id})

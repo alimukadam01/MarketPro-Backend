@@ -193,23 +193,24 @@ register(SearchType(
     label="Returned items",
     model=ReturnedItem,
     module="returned_items",
-    text_fields=["invoice_item__product__name", "invoice_item__product__base__name",
+    text_fields=["product__name", "product__base__name", "customer__person__name",
                  "reason", "invoice_item__sales_invoice__invoice_number"],
     number_fields=["invoice_item__sales_invoice"],
     choice_fields={"return_type": None},
-    select_related=["invoice_item__product__base", "invoice_item__sales_invoice"],
-    order_by=["-created_at", "-id"],
+    select_related=["product__base", "customer__person", "invoice_item__sales_invoice"],
+    order_by=["-return_date", "-id"],
     priority=70,
     to_hit=lambda returned: Hit(
         id=returned.id,
-        title=product_label(returned.invoice_item.product),
+        title=product_label(returned.product),
         subtitle=joined(
-            returned.invoice_item.sales_invoice.invoice_number
-            or f"#{returned.invoice_item.sales_invoice_id}",
+            (returned.invoice_item.sales_invoice.invoice_number
+             or f"#{returned.invoice_item.sales_invoice_id}")
+            if returned.invoice_item_id else "No invoice",
             f"x {returned.quantity}",
             returned.get_return_type_display(),
         ),
-        date=returned.created_at,
+        date=returned.return_date,
         status=status("DMG", "Damaged", "danger") if returned.is_damaged else None,
         link=link("/returned-items/update-returned-item", returned_item_id=returned.id),
     ),
