@@ -179,17 +179,24 @@ class PurchaseInvoiceFilter(filters.FilterSet):
 
 
 class ReturnedItemFilter(filters.FilterSet):
-    """The returned items list: by invoice number, product, customer, where
-    the goods went and whether they came back damaged. The date is the page's
-    period switch."""
+    """The returned items list: by invoice number, product, customer, kind,
+    where the goods went and whether they came back damaged. The date is the
+    page's period switch, on the return date (fix plan 6.3)."""
+
+    KIND_CHOICES = [
+        ('invoice', 'From an invoice'),
+        ('no_invoice', 'No invoice'),
+    ]
 
     # The number on the invoice, matched in part - not the internal id the
     # old filter asked for, which nobody ever sees.
     invoice_number = filters.CharFilter(
         field_name='invoice_item__sales_invoice__invoice_number', lookup_expr='icontains')
-    # The base product: one pick covers all its variants.
-    product = filters.NumberFilter(field_name='invoice_item__product__base')
-    customer = filters.NumberFilter(field_name='invoice_item__sales_invoice__customer')
+    # The base product: one pick covers all its variants. Read off the return,
+    # so a return with no invoice is found too.
+    product = filters.NumberFilter(field_name='product__base')
+    customer = filters.NumberFilter(field_name='customer')
+    kind = filters.ChoiceFilter(choices=KIND_CHOICES, method='filter_kind')
     return_type = filters.ChoiceFilter(choices=ReturnedItem.RETURN_TYPES)
     is_damaged = filters.BooleanFilter()
 
@@ -200,6 +207,9 @@ class ReturnedItemFilter(filters.FilterSet):
             'invoice_item__sales_invoice__id', 'invoice_item__product__name',
             'invoice_item__product__base__name', 'quantity',
         ]
+
+    def filter_kind(self, queryset, name, value):
+        return queryset.filter(invoice_item__isnull=(value == 'no_invoice'))
 
 
 class PurchaseQuotationFilter(filters.FilterSet):

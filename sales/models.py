@@ -10,6 +10,7 @@ from root.utils import generateTransactionId, local_date
 from root.models import Business, BusinessConfig, Customer, BaseItem, Supplier, Location, BaseQuerySet
 from audit.helpers import audited_update
 from audit.context import automatic
+from inventory.costing import money2
 from .lines import line_tax as _line_tax, line_total as _line_total, no_discount, no_tax
 
 # A database default of {} for a JSON column, for the code still live during a
@@ -141,8 +142,13 @@ class SettledInvoiceMixin:
         return cached
 
     @property
+    def returns_credited(self):
+        """What returns pay off on this invoice; a sales invoice overrides it."""
+        return 0
+
+    @property
     def amount_paid(self):
-        return self.receipts_paid + self.pool_applied
+        return self.receipts_paid + self.returns_credited + self.pool_applied
 
     @property
     def payment_status(self):
@@ -447,6 +453,38 @@ class SalesInvoice(SettledInvoiceMixin, models.Model):
     def __str__(self):
         return f"{self.id}-{self.invoice_number}-{self.total}-{self.status}"
 
+    @property
+    def returns_credited(self):
+        """
+        What this invoice's returns have paid off on it (fix plan 6.1): the
+        value of its counting returns. A return pays its own invoice first,
+        like a payment that names it, so payment status, what is still owed
+        and invoice_room all take it off. accounts.settlement sets
+        `_returns_credited` for a whole page in one query.
+        """
+        cached = getattr(self, '_returns_credited', None)
+        if cached is None:
+            cached = ReturnedItem.objects.counting().filter(
+                invoice_item__sales_invoice_id=self.pk).value()
+            self._returns_credited = cached
+        return cached
+
+    def discount_share(self):
+        """
+        The part of sub_total the invoice's own discount takes off, 0 to 1:
+        what a return gives back of each line after the line's discount.
+        """
+        subtotal = float(self.sub_total or 0)
+        if not self.discount or subtotal <= 0:
+            return 0.0
+        if self.discount.get('type') == 'percentage':
+            share = float(self.discount.get('value') or 0) / 100
+        elif self.discount.get('type') == 'amount':
+            share = float(self.discount.get('value') or 0) / subtotal
+        else:
+            share = 0.0
+        return min(max(share, 0.0), 1.0)
+
     def extra_charges_sum(self):
         """
         This invoice's named charges, totalled.
@@ -657,6 +695,30 @@ class SalesInvoiceItem(BaseItem):
     @property
     def is_partially_returned(self):
         return self.returned_quantity > 0 and not self.is_returned
+
+    @property
+    def returnable_quantity(self):
+        """
+        The units not yet returned, which caps a new return (fix plan 6.3).
+        returned_quantity holds only the returns saved before the release
+        (less those added back); the newer ones are counted here, so the
+        line's own figures and the invoice total stay as they are.
+        """
+        newer = sum(r.quantity for r in self.returns.all()
+                    if not r.lowers_invoice and r.return_type != 'to_invoice')
+        return max(self.quantity - self.returned_quantity - newer, 0)
+
+    def unit_value(self):
+        """
+        One unit's worth to a return, without tax (owner, 4 Dec): the price
+        after the line's discount and the invoice's, 2 dp.
+        """
+        if not self.quantity:
+            return 0.0
+        after_line = _line_total(self.unit_price, self.quantity, self.quantity,
+                                 self.discount) / self.quantity
+        share = self.sales_invoice.discount_share()
+        return money2(after_line * (1 - share))
 
     def compute_restock_delta(self) -> int:
         """
@@ -1198,13 +1260,35 @@ class PurchaseQuotationItem(BaseItem):
 
 
 class ReturnedItemsQuerySet(BaseQuerySet):
-    pass
+
+    def counting(self):
+        """
+        The returns that count on their own date (fix plan 6.1): saved after
+        the release, not added back to their invoice, and not from a draft or
+        cancelled invoice - a sale that does not count has no return that
+        does. Each one credits its customer's khaata and comes off revenue in
+        its own month.
+        """
+        return (self.filter(lowers_invoice=False)
+                .exclude(return_type='to_invoice')
+                .exclude(Q(invoice_item__isnull=False)
+                         & Q(invoice_item__sales_invoice__status__in=(
+                             SalesInvoice.CANCELLED_STATUSES + SalesInvoice.DRAFT_STATUSES))))
+
+    def with_value(self):
+        """`amount`: quantity x unit_price, the return's worth without tax."""
+        return self.annotate(amount=models.ExpressionWrapper(
+            F('quantity') * F('unit_price'), output_field=models.FloatField()))
+
+    def value(self):
+        return self.with_value().aggregate(total=Sum('amount'))['total'] or 0
 
 
-class ReturnedItemManager(models.Manager):
+class ReturnedItemManager(models.Manager.from_queryset(ReturnedItemsQuerySet)):
+    # From the queryset, so ReturnedItem.objects.counting() works directly.
 
     def get_queryset(self):
-        return ReturnedItemsQuerySet(self.model)
+        return ReturnedItemsQuerySet(self.model, using=self._db)
 
     def total_returned_items(self, business_id, num_days=None):
         queryset = self.get_queryset().for_business(business_id)
@@ -1227,17 +1311,53 @@ class ReturnedItem(models.Model):
         on_delete=models.CASCADE, 
         related_name='returned_items'
     )
+    # The sale line it came back from. Empty on a return entered with no
+    # invoice (fix plan 6.2).
     invoice_item = models.ForeignKey(
         SalesInvoiceItem,
         on_delete=models.CASCADE,
         related_name='returns',
+        null=True, blank=True,
     )
+    # What came back: the line's product, or the one picked when there is no
+    # invoice. One return is one product.
+    product = models.ForeignKey(
+        'root.ProductVariant', models.CASCADE,
+        related_name='returns', null=True, blank=True)
+    # Whose khaata it credits: the invoice's customer (kept in step with it,
+    # sales.signals), the one picked, or nobody.
+    customer = models.ForeignKey(
+        Customer, models.CASCADE,
+        related_name='returns', null=True, blank=True)
+    # The day the goods came back. The khaata, profit and the cost walk all
+    # read it; created_at is only when it was typed.
+    return_date = models.DateField(default=timezone.localdate)
+    # Per unit, without tax (owner, 4 Dec): the line's price after its own
+    # and the invoice's discount, or the price entered for a return with no
+    # invoice. 2 dp. Empty on a return saved before the release, whose value
+    # is already out of its invoice's total.
+    unit_price = models.FloatField(null=True, blank=True)
+    # Per unit, what the units went back into stock at: the line's cost at
+    # sale, or the average on the return date with no invoice. Set by the
+    # cost walk (inventory/costing.py) once restocked; cost of goods sold
+    # falls by quantity x unit_cost then.
+    unit_cost = models.FloatField(null=True, blank=True)
+    # Saved before the release (fix plan 6.1): the old rule, under which the
+    # return lowers its invoice through the line's returned_quantity. Set by
+    # migration 0040 on every return that existed; never on a new one.
+    lowers_invoice = models.BooleanField(default=False)
+    # The cash given back: a Sales Return Refund on the customer's khaata, or
+    # a cash adjustment when there is no customer. Deleted with the return.
+    money_entry = models.ForeignKey(
+        'accounts.Transaction', models.SET_NULL,
+        related_name='sales_returns', null=True, blank=True)
+    # The popup's Description and the Create form's Notes.
     reason = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     quantity = models.IntegerField(default=0)
     return_type = models.CharField(
-        max_length=256, choices=RETURN_TYPES, 
+        max_length=256, choices=RETURN_TYPES,
         null=True, blank=True
     )
     is_damaged = models.BooleanField(default=False)
@@ -1247,11 +1367,22 @@ class ReturnedItem(models.Model):
     def is_returned(self):
         if self.return_type == None:
             return False
-        
+
         return True
 
+    @property
+    def value(self):
+        """What the return is worth, without tax; None under the old rule."""
+        if self.unit_price is None:
+            return None
+        return money2(self.quantity * self.unit_price)
+
     def __str__(self):
-        return f"Return for {self.invoice_item.product.base.name} ({self.invoice_item.product.name}) from Invoice {self.invoice_item.sales_invoice.invoice_number} on {local_date(self.created_at)}"
+        product = self.product or (self.invoice_item.product if self.invoice_item else None)
+        name = f"{product.base.name} ({product.name})" if product else "a product"
+        source = (f" from Invoice {self.invoice_item.sales_invoice.invoice_number}"
+                  if self.invoice_item else "")
+        return f"Return for {name}{source} on {self.return_date}"
 
 
 

@@ -8,7 +8,10 @@ the invoices, so it is rebuilt whenever one of them changes:
 
     opening   a starting cost for stock no purchase explains     (anchor)
     purchase  units in at their cost, tax included               (derived)
-    return    units back to stock from a sale, at the average    (derived)
+    return    units back to stock from a sale                     (derived)
+              - saved after the release (fix plan 6): at its line's
+                cost at sale, or the average with no invoice
+              - saved before: at the average, as it always was
     sale      units out; the line saves the average as its cost  (derived)
     count     a stock count: quantity set to the counted figure  (anchor)
     edit      the cost typed on the inventory item               (anchor)
@@ -139,30 +142,35 @@ def gather_events(M, item):
     for line in sales:
         events.append((local_day(line.sales_invoice.date_issued), 'sale', line, line.pk))
 
+    # Restocked returns, on their return date (for a return saved before the
+    # release, the day it was typed, which migration 0040 copied there). A
+    # return from a draft or cancelled invoice is skipped, as its sale is.
     returns = (
         M.ReturnedItem.objects
         .filter(business_id=business_id, return_type='to_inventory',
-                invoice_item__product_id=product_id)
-        .exclude(invoice_item__sales_invoice__status__in=NOT_A_SALE_STATUSES)
+                product_id=product_id)
+        .exclude(invoice_item__isnull=False,
+                 invoice_item__sales_invoice__status__in=NOT_A_SALE_STATUSES)
         .select_related('invoice_item__sales_invoice')
     )
     for returned in returns:
         if returned.quantity > 0:
-            events.append((local_day(returned.created_at), 'return', returned, returned.pk))
+            events.append((returned.return_date, 'return', returned, returned.pk))
 
     return [e for e in events if e[0] is not None]
 
 
 def walk(M, item):
     """
-    Walk this stock row's events in order. Returns (rows, sale_costs, average):
-    the history rows to store (anchors keep their instance), each sale line's
-    cost by id, and the last average (None when nothing ever priced it).
+    Walk this stock row's events in order. Returns (rows, sale_costs,
+    return_costs, average): the history rows to store (anchors keep their
+    instance), each sale line's cost by id, each newer return's cost by id,
+    and the last average (None when nothing ever priced it).
     """
     events = sorted(gather_events(M, item),
                     key=lambda e: (e[0], SAME_DAY_ORDER[e[1]], e[3]))
     quantity, average = 0, None
-    rows, sale_costs = [], {}
+    rows, sale_costs, return_costs = [], {}, {}
 
     for day, kind, payload, _ in events:
         if kind == 'opening':
@@ -183,11 +191,29 @@ def walk(M, item):
                 purchase_invoice_item_id=line.pk,
                 reference=line.purchase_invoice.invoice_number or ''), quantity, average))
         elif kind == 'return':
+            line = payload.invoice_item
+            cost = None
+            if not payload.lowers_invoice:
+                # Back in at what its sale took out (owner, 4 Dec): this walk's
+                # cost for the line, else the one it saved. With no invoice, or
+                # a sale nothing priced, at the average, which then stays put.
+                if line is not None:
+                    cost = sale_costs.get(line.pk, line.unit_cost_at_sale)
+                if cost is None:
+                    cost = average
+                if cost is not None:
+                    if average is None or quantity <= 0:
+                        average = cost
+                    else:
+                        average = ((quantity * average + payload.quantity * cost)
+                                   / (quantity + payload.quantity))
+                return_costs[payload.pk] = money2(cost)
             quantity += payload.quantity
             rows.append(('return', dict(
-                effective_date=day, quantity=payload.quantity, unit_cost=None,
+                effective_date=day, quantity=payload.quantity, unit_cost=money2(cost),
                 sales_invoice_item_id=payload.invoice_item_id,
-                reference=payload.invoice_item.sales_invoice.invoice_number or ''), quantity, average))
+                reference=((line.sales_invoice.invoice_number or '') if line is not None
+                           else f'Return #{payload.pk}')), quantity, average))
         elif kind == 'sale':
             sale_costs[payload.pk] = money2(average)
             quantity -= payload.quantity
@@ -203,12 +229,13 @@ def walk(M, item):
                 average = float(payload.unit_cost)
             rows.append(('anchor', payload, quantity, average))
 
-    return rows, sale_costs, average
+    return rows, sale_costs, return_costs, average
 
 
 def rebuild_item(M, item):
-    """Rebuild one stock row's history, its cost and its sale lines' costs."""
-    rows, sale_costs, average = walk(M, item)
+    """Rebuild one stock row's history, its cost and its sale lines' and
+    returns' costs."""
+    rows, sale_costs, return_costs, average = walk(M, item)
 
     M.InventoryCostEntry.objects.filter(
         inventory_item_id=item.pk, entry_type__in=DERIVED_TYPES).delete()
@@ -237,6 +264,19 @@ def rebuild_item(M, item):
             changed.append(line)
     if changed:
         M.SalesInvoiceItem.objects.bulk_update(changed, ['unit_cost_at_sale'], batch_size=500)
+
+    # Returns saved after the release: the cost they went back in at, which
+    # profit takes off cost of goods sold; none until restocked.
+    returns = M.ReturnedItem.objects.filter(
+        business_id=item.business_id, product_id=item.product_id, lowers_invoice=False)
+    changed = []
+    for returned in returns.only('id', 'unit_cost'):
+        cost = return_costs.get(returned.pk)
+        if returned.unit_cost != cost:
+            returned.unit_cost = cost
+            changed.append(returned)
+    if changed:
+        M.ReturnedItem.objects.bulk_update(changed, ['unit_cost'], batch_size=500)
 
     if average is not None:
         cost = money2(average)
@@ -364,8 +404,8 @@ def count_quantity(M, item):
     returned = sum(
         r.quantity for r in M.ReturnedItem.objects
         .filter(business_id=item.business_id, return_type='to_inventory',
-                invoice_item__product_id=item.product_id)
-        if local_day(r.created_at) > day)
+                product_id=item.product_id)
+        if r.return_date > day)
     return item.quantity - (received + returned - sold)
 
 

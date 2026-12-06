@@ -8,7 +8,7 @@ from root.models import Customer, Expense, Person, Supplier
 from root.utils import local_date
 from inventory.models import InventoryItem
 from sales.models import (
-    PurchaseInvoice, PurchaseReceipt, SalesInvoice, SalesInvoiceItem,
+    PurchaseInvoice, PurchaseReceipt, ReturnedItem, SalesInvoice, SalesInvoiceItem,
     SalesReceipt
 )
 from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, PartyPayment, Transaction
@@ -182,7 +182,9 @@ def _party_balance(business_id, kind, party, receipts):
              + opening balance
 
     "What settles" is on-account payments and credit notes; "what adds" is
-    refunds and debit notes (Transaction.PARTY_EFFECTS).
+    refunds and debit notes (Transaction.PARTY_EFFECTS). A customer's sales
+    returns saved after the release settle too (fix plan 6.1), at their
+    value.
 
     Three aggregates rather than a settlement pass, because list screens call
     this once per party. The engine's balance is the same figure by
@@ -203,7 +205,11 @@ def _party_balance(business_id, kind, party, receipts):
     opening = getattr(party, 'opening_balance', None)
     opening_amount = opening.amount if opening else 0
 
-    return round(invoiced - paid - settles + adds + opening_amount)
+    returned = (ReturnedItem.objects.counting()
+                .filter(business_id=business_id, customer_id=party.id).value()
+                if kind == 'customer' else 0)
+
+    return round(invoiced - paid - settles + adds - returned + opening_amount)
 
 
 def customer_balance(customer, business_id):
@@ -475,7 +481,7 @@ WALK_ORDER = {
     'opening': 0,
     'invoice': 1, 'loan_given': 1, 'loan_received': 1,
     'payment': 2, 'loan_recovered': 2, 'loan_repayment': 2, 'set_off': 2,
-    'credit_note': 3, 'debit_note': 3, 'refund': 3,
+    'credit_note': 3, 'debit_note': 3, 'refund': 3, 'sales_return': 3,
 }
 
 
@@ -546,6 +552,28 @@ def _side_rows(business_id, kind, role, person):
                 'naam': 0,
                 'jama': receipt.amount or 0,
             })
+
+        # Sales returns, on their own date (fix plan 6.1): a Credit. One from
+        # an invoice names it, so the walk takes it as that invoice's own,
+        # like its payments.
+        returns = (ReturnedItem.objects.counting().with_value()
+                   .filter(business_id=business_id, customer_id=role.id)
+                   .select_related('invoice_item__sales_invoice'))
+        for returned in returns:
+            invoice = returned.invoice_item.sales_invoice if returned.invoice_item else None
+            row = {
+                'date': returned.return_date.isoformat(),
+                '_seq': returned.created_at.isoformat(),
+                '_order': WALK_ORDER['sales_return'],
+                'description': LABELS['sales_return'],
+                'reference': ((invoice.invoice_number or str(invoice.id)) if invoice
+                              else f'Return #{returned.id}'),
+                'naam': 0,
+                'jama': returned.amount or 0,
+            }
+            if invoice is not None:
+                row['_for'] = f's{invoice.id}'
+            rows.append(row)
 
     if role is not None and kind == 'supplier':
         invoices = (
@@ -1210,6 +1238,23 @@ def profit_estimate(business_id, date_from, date_to):
                              else current_cost.get(item.product_id) or 0)
         for item in items)
 
+    # Sales returns, in the month they came back (fix plan 6.1). Their value,
+    # without tax, comes off revenue; sales tax collected stays as invoiced
+    # (owner, 4 Dec). Their cost comes off cost of goods sold only once they
+    # are restocked, at what the cost walk put them back into stock at; one
+    # never restocked - damaged, thrown away - keeps its cost as a loss.
+    # Returns saved before the release are already out of their invoices'
+    # totals and net quantities above, so they are not here.
+    returns = ReturnedItem.objects.counting().filter(
+        business_id=business_id,
+        return_date__gte=date_from, return_date__lte=date_to)
+    sales_returns = returns.value()
+    revenue -= sales_returns
+    cogs -= sum(
+        returned.quantity * returned.unit_cost
+        for returned in returns.filter(return_type='to_inventory', unit_cost__isnull=False)
+        .only('quantity', 'unit_cost'))
+
     # The transaction linked to an expense owns that expense's date, because
     # Expense itself has no date field and backdating is unrestricted. Dating
     # these by created_at - the row's insertion timestamp - put a backdated
@@ -1241,7 +1286,9 @@ def profit_estimate(business_id, date_from, date_to):
                         - by_type.get('supplier_debit_note', 0))
 
     return {
+        # After sales returns; sales_returns says how much they took off.
         'revenue': round(revenue),
+        'sales_returns': round(sales_returns),
         'cost_of_goods_sold': round(cogs),
         'expenses': round(expenses + salaries),
         'supplier_credits': round(supplier_credits),

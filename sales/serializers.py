@@ -1,12 +1,16 @@
 import math
 
 from django.db import transaction
+from django.utils import timezone
 from django.db.models import Q, Sum
 from rest_framework import serializers
 
 from projects.models import ProjectPurchaseInvoice, ProjectSalesInvoice
 from core.serializers import SimpleUserSerializer
-from root.models import Location
+from accounts.models import MoneyAccount
+from root.utils import local_date
+from inventory.costing import money2
+from root.models import Customer, Location, ProductVariant
 from root.serializers import (
     BusinessSerializer, ProductVariantSerializer, SimpleBusinessSerializer,
     SimpleCustomerSerializer, SimpleSupplierSerializer,
@@ -23,8 +27,10 @@ from .utils import (
     checkSalesInvoiceItemCreateFields,
     invoice_room,
     payment_date_error,
+    follow_return_cash,
     overpaid_by,
     receive_into_stock,
+    record_return_cash,
     refund_new_overpayment,
     restock_held,
     restock_purchase,
@@ -863,6 +869,7 @@ class PurchaseReceiptCreateSerializer(PaymentReceiptCreateSerializer):
 class SalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerializer):
 
     product = ProductVariantSerializer(read_only=True)
+    unit_value = serializers.ReadOnlyField()
     extra_fields_display = serializers.SerializerMethodField()
     line_total = serializers.SerializerMethodField()
 
@@ -872,6 +879,7 @@ class SalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerializer):
             'id', 'sales_invoice', 'product', 'unit_price', 'quantity', 'returned_quantity', 'net_quantity',
             'track_code', 'notes', 'quantity_received', 'is_deducted', 'is_returned',
             'discount', 'extra_fields', 'extra_fields_display', 'line_total',
+            'returnable_quantity', 'unit_value',
         ]
         # Set when the line is created, never edited in place (sales/lines.py).
         read_only_fields = ['discount', 'extra_fields']
@@ -888,6 +896,7 @@ class SalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerializer):
 class SimpleSalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerializer):
 
     product = ProductVariantSerializer(read_only=True)
+    unit_value = serializers.ReadOnlyField()
     extra_fields_display = serializers.SerializerMethodField()
     line_total = serializers.SerializerMethodField()
 
@@ -897,6 +906,10 @@ class SimpleSalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerial
             'id', 'sales_invoice', 'product', 'unit_price', 'quantity', 'returned_quantity', 'net_quantity',
             'quantity_received', 'discount', 'is_deducted', 'is_returned',
             'extra_fields', 'extra_fields_display', 'line_total',
+            # The units not yet returned: the Return Item popup's cap (6.3),
+            # and the price a return from this line takes (after discounts,
+            # without tax), shown on the Create Returned Item form.
+            'returnable_quantity', 'unit_value',
         ]
         read_only_fields = ['discount', 'extra_fields']
 
@@ -1477,56 +1490,246 @@ class SalesReceiptCreateSerializer(PaymentReceiptCreateSerializer):
 
 
 class ReturnedItemSerializer(serializers.ModelSerializer):
+    """
+    A return as the Returned Items list shows it (fix plan 6.3): both kinds,
+    from an invoice or not. invoice_item is null on a return with no invoice;
+    product, customer and sales_invoice are read off the return itself, so
+    neither kind needs its line to be shown.
+    """
 
     invoice_item = CompleteSalesInvoiceItemSerializer(read_only=True)
+    product = ProductVariantSerializer(read_only=True)
+    customer_name = serializers.SerializerMethodField()
+    sales_invoice = serializers.SerializerMethodField()
+    value = serializers.ReadOnlyField()
+    cash_back = serializers.SerializerMethodField()
 
     class Meta:
         model = ReturnedItem
         fields = [
-            'id', 'invoice_item', 'is_damaged', 'reason', 'is_returned',
-            'return_type', 'quantity', 'created_at', 'updated_at'
+            'id', 'invoice_item', 'product', 'customer', 'customer_name',
+            'sales_invoice', 'return_date', 'quantity', 'unit_price', 'value',
+            'unit_cost', 'cash_back', 'money_entry', 'lowers_invoice',
+            'is_damaged', 'reason', 'is_returned', 'return_type',
+            'created_at', 'updated_at',
         ]
+
+    def get_customer_name(self, instance):
+        return instance.customer.name if instance.customer_id else None
+
+    def get_sales_invoice(self, instance):
+        line = instance.invoice_item
+        if line is None:
+            return None
+        invoice = line.sales_invoice
+        return {'id': invoice.id, 'invoice_number': invoice.invoice_number,
+                'date_issued': invoice.date_issued}
+
+    def get_cash_back(self, instance):
+        entry = instance.money_entry
+        return abs(entry.amount) if entry is not None else None
 
 
 class ReturnedItemCreateUpdateSerializer(serializers.ModelSerializer):
+    """
+    Saves a return (fix plan 6). Two ways in:
 
-    invoice_item = SimpleSalesInvoiceItemSerializer(read_only=True)
+    - the Return Item popup on an invoice line: the line comes from the URL
+      (context invoice_item_id), and the popup sends quantity, return_date,
+      reason and is_damaged;
+    - the Create form on the Returned Items page: an invoice line, or a
+      product with or without a customer, plus the cash given back.
+
+    One return is one product (owner, 4 Dec). A return from an invoice takes
+    its customer and its line's price after discounts, without tax, and is
+    capped at the line's units not yet returned. Saving never touches stock:
+    Restock does. Every new return counts on its own date (lowers_invoice
+    False); only those saved before the release lower their invoice.
+    """
+
+    invoice_item = serializers.PrimaryKeyRelatedField(
+        queryset=SalesInvoiceItem.objects.none(), required=False, allow_null=True)
+    product = serializers.PrimaryKeyRelatedField(
+        queryset=ProductVariant.objects.none(), required=False, allow_null=True)
+    customer = serializers.PrimaryKeyRelatedField(
+        queryset=Customer.objects.none(), required=False, allow_null=True)
+    quantity = serializers.IntegerField(min_value=1)
+    return_date = serializers.DateField(required=False)
+    unit_price = serializers.FloatField(required=False, allow_null=True, min_value=0)
+    # The Cash given back switch and the account the cash left.
+    cash_back = serializers.BooleanField(write_only=True, required=False, default=False)
+    account = serializers.PrimaryKeyRelatedField(
+        queryset=MoneyAccount.objects.none(), write_only=True, required=False,
+        allow_null=True)
 
     class Meta:
         model = ReturnedItem
-        fields = ['id', 'invoice_item', 'reason', 'quantity', 'is_damaged']
+        fields = [
+            'id', 'invoice_item', 'product', 'customer', 'quantity', 'return_date',
+            'unit_price', 'reason', 'is_damaged', 'cash_back', 'account',
+        ]
+
+    # Once restocked or added back, stock or the invoice has already moved, so
+    # only these can change (owner, 4 Dec).
+    AFTER_RETURNED = ('reason', 'is_damaged')
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        business_id = self.context.get('business_id')
+        if business_id:
+            self.fields['invoice_item'].queryset = SalesInvoiceItem.objects.filter(
+                business_id=business_id)
+            self.fields['product'].queryset = ProductVariant.objects.filter(
+                base__business_id=business_id)
+            self.fields['customer'].queryset = Customer.objects.filter(
+                business_id=business_id)
+            self.fields['account'].queryset = MoneyAccount.objects.filter(
+                business_id=business_id, is_active=True)
+
+    def validate(self, attrs):
+        if self.instance is None:
+            return self._validate_new(attrs)
+        return self._validate_edit(self.instance, attrs)
+
+    def _line(self, attrs):
+        line_id = self.context.get('invoice_item_id')
+        if line_id is None:
+            return attrs.get('invoice_item')
+        line = (SalesInvoiceItem.objects
+                .filter(pk=line_id, business_id=self.context.get('business_id'))
+                .first())
+        if line is None:
+            raise serializers.ValidationError({'invoice_item': 'This invoice line was not found.'})
+        return line
+
+    @staticmethod
+    def _check_date(line, day):
+        issued = line.sales_invoice.date_issued
+        if issued and day < local_date(issued):
+            raise serializers.ValidationError({
+                'return_date': 'A return cannot be dated before its invoice '
+                               f'({local_date(issued):%d/%m/%Y}).'})
+
+    @staticmethod
+    def _check_quantity(line, quantity, own=0):
+        room = line.returnable_quantity + own
+        if quantity > room:
+            raise serializers.ValidationError({
+                'quantity': f'At most {room} of this line can still be returned.'})
+
+    def _validate_new(self, attrs):
+        line = self._line(attrs)
+        attrs['return_date'] = attrs.get('return_date') or timezone.localdate()
+
+        if line is not None:
+            invoice = line.sales_invoice
+            if invoice.status in invoice.CANCELLED_STATUSES + invoice.DRAFT_STATUSES:
+                raise serializers.ValidationError({
+                    'invoice_item': 'A draft or cancelled invoice has no sale to return.'})
+            customer = attrs.get('customer')
+            if customer is not None and customer.pk != invoice.customer_id:
+                raise serializers.ValidationError({
+                    'customer': 'This invoice belongs to another customer.'})
+            self._check_date(line, attrs['return_date'])
+            self._check_quantity(line, attrs['quantity'])
+            attrs['invoice_item'] = line
+            attrs['product'] = line.product
+            attrs['customer'] = invoice.customer
+            # The line's price after discounts, without tax; not typed.
+            attrs['unit_price'] = line.unit_value()
+        else:
+            product = attrs.get('product')
+            if product is None:
+                raise serializers.ValidationError({'product': 'Pick the product that came back.'})
+            if attrs.get('unit_price') is None:
+                # Blank takes the stock price (owner, 27 Nov).
+                stock_price = (InventoryItem.objects
+                               .filter(business_id=self.context.get('business_id'),
+                                       product=product)
+                               .values_list('unit_price', flat=True).first())
+                if stock_price is None:
+                    raise serializers.ValidationError({
+                        'unit_price': 'This product has no stock price. Enter a price.'})
+                attrs['unit_price'] = stock_price
+            attrs['unit_price'] = money2(attrs['unit_price'])
+
+        if attrs.get('cash_back'):
+            if attrs.get('account') is None:
+                raise serializers.ValidationError({
+                    'account': 'Pick the money account the cash was given from.'})
+            if round(attrs['quantity'] * attrs['unit_price']) < 1:
+                raise serializers.ValidationError({
+                    'cash_back': 'This return is worth nothing, so no cash can be given back.'})
+        return attrs
+
+    def _validate_edit(self, instance, attrs):
+        # Who and what it was cannot change: delete and enter it again.
+        for name, current in (('invoice_item', instance.invoice_item),
+                              ('product', instance.product),
+                              ('customer', instance.customer)):
+            if name in attrs and attrs[name] != current:
+                raise serializers.ValidationError({
+                    name: 'This cannot be changed. Delete the return and enter it again.'})
+            attrs.pop(name, None)
+        attrs.pop('cash_back', None)
+        attrs.pop('account', None)
+
+        changes = {name for name, value in attrs.items()
+                   if getattr(instance, name) != value}
+        if instance.is_returned:
+            locked = changes - set(self.AFTER_RETURNED)
+            if locked:
+                raise serializers.ValidationError({
+                    name: 'Only the reason and the damaged tick can change once '
+                          'the return is restocked or added back.'
+                    for name in sorted(locked)})
+
+        line = instance.invoice_item
+        if 'unit_price' in changes:
+            if line is not None or instance.lowers_invoice:
+                raise serializers.ValidationError({
+                    'unit_price': "A return from an invoice takes its line's price."})
+            if attrs['unit_price'] is None:
+                raise serializers.ValidationError({'unit_price': 'Enter a price.'})
+            attrs['unit_price'] = money2(attrs['unit_price'])
+        if line is not None:
+            if 'return_date' in changes:
+                self._check_date(line, attrs['return_date'])
+            if 'quantity' in changes:
+                self._check_quantity(line, attrs['quantity'], own=instance.quantity)
+        return attrs
 
     def create(self, validated_data):
-
-        invoice_item = SalesInvoiceItem.objects.get(
-            id=self.context["invoice_item_id"])
-        invoice_item.returned_quantity += validated_data['quantity']
+        cash_back = validated_data.pop('cash_back', False)
+        account = validated_data.pop('account', None)
+        request = self.context.get('request')
+        user_id = getattr(getattr(request, 'user', None), 'id', None)
 
         with transaction.atomic():
-            returned_item = ReturnedItem.objects.create(
+            returned = ReturnedItem.objects.create(
                 business_id=self.context['business_id'],
-                invoice_item_id=self.context["invoice_item_id"],
-                **validated_data
-            )
-            invoice_item.save()
-
-        return returned_item
+                lowers_invoice=False,
+                **validated_data)
+            if cash_back:
+                returned.money_entry = record_return_cash(returned, account, user_id)
+                returned.save(update_fields=['money_entry'])
+        return returned
 
     def update(self, instance: ReturnedItem, validated_data):
-
         old_quantity = instance.quantity
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
 
-        invoice_item = SalesInvoiceItem.objects.get(
-            id=self.context["invoice_item_id"])
-        invoice_item.returned_quantity -= old_quantity
-        invoice_item.returned_quantity += instance.quantity
-
         with transaction.atomic():
             instance.save()
-            invoice_item.save()
+            if instance.lowers_invoice and instance.invoice_item_id and instance.return_type != 'to_invoice':
+                # The old rule: the line carries the return, and its post_save
+                # recomputes the invoice total.
+                line = instance.invoice_item
+                line.returned_quantity += instance.quantity - old_quantity
+                line.save(update_fields=['returned_quantity'])
+            follow_return_cash(instance)
 
         return instance
 

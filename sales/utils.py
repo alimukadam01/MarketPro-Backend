@@ -13,7 +13,7 @@ from inventory.models import InventoryItem
 from .models import PurchaseInvoice
 from .models import PurchaseInvoiceItemRestock
 from root.utils import generateTransactionId, local_date, whatsapp_number
-from audit.helpers import audited_bulk_create, audited_bulk_update
+from audit.helpers import audited_bulk_create, audited_bulk_update, audited_update
 from audit.context import automatic
 from .stock_rule import skip_purchase_line, skip_sales_line, stock_applies
 
@@ -628,10 +628,14 @@ def invoice_room(invoice):
     back to the khaata for the next debt. It was capped at the pool's share
     before, which made a customer who paid such an invoice separately look
     as if the advance had paid it.
+
+    Its returns count like its own payments (fix plan 6.1): what came back is
+    no longer owed on it.
     """
     return max(
         float(invoice.total or 0)
-        - float(live_receipt_total(invoice)),
+        - float(live_receipt_total(invoice))
+        - float(getattr(invoice, 'returns_credited', 0) or 0),
         0.0,
     )
 
@@ -917,6 +921,79 @@ def sync_charge_expenses(invoice):
                 'payment_method': method,
             })
 
+
+def returns_follow_customer(invoice):
+    """
+    Put the invoice's returns on its customer's khaata (fix plan 6.1). The
+    khaata reads a return's own customer, so an invoice moved to another
+    customer - an edit, or capture-customer's one-column update - takes its
+    returns with it.
+    """
+    from .models import ReturnedItem
+    audited_update(
+        ReturnedItem.objects.filter(invoice_item__sales_invoice_id=invoice.pk)
+        .exclude(customer_id=invoice.customer_id),
+        customer_id=invoice.customer_id)
+
+
+# ── A sales return's cash (fix plan 6.2) ─────────────────────────────────────
+
+def return_cash_description(returned):
+    """'Sales return #12: 3 Tin (4L)', naming the return in the entry."""
+    product = returned.product
+    if product is None:
+        name = 'items'
+    elif product.name:
+        name = f"{product.base.name} ({product.name})"
+    else:
+        name = product.base.name
+    return f"Sales return #{returned.pk}: {returned.quantity} {name}"
+
+
+def return_cash_amount(returned):
+    """The cash given back: the return's value, in whole rupees as every
+    transaction is."""
+    return int(round(returned.value or 0))
+
+
+def record_return_cash(returned, account, user_id=None):
+    """
+    Record the cash given back for a return, out of `account`, on the return
+    date. Returns the Transaction.
+
+    With a customer it is a Sales Return Refund on their khaata (owner, 4 Dec):
+    a Debit that cancels the return's Credit, so their balance ends where it
+    was and the cash leaves the account. With no customer there is no khaata,
+    so it is a cash adjustment (owner, 27 Nov), its notes naming the return.
+    """
+    from accounts.models import PartyPayment, Transaction
+
+    amount = return_cash_amount(returned)
+    common = dict(
+        business_id=returned.business_id, account=account, date=returned.return_date,
+        payment_method=ACCOUNT_PAYMENT_METHOD.get(account.type, 'cash'),
+        status='C', notes=return_cash_description(returned), created_by_id=user_id)
+    if returned.customer_id:
+        entry = Transaction.objects.create(type='sales_return_refund', amount=amount, **common)
+        PartyPayment.objects.create(
+            business_id=returned.business_id, customer_id=returned.customer_id,
+            transaction=entry)
+    else:
+        entry = Transaction.objects.create(type='cash_adjustment', amount=-amount, **common)
+    return entry
+
+
+def follow_return_cash(returned):
+    """Keep a return's cash entry in step with an edit of the return: its
+    amount, date and notes."""
+    entry = returned.money_entry
+    if entry is None:
+        return
+    amount = return_cash_amount(returned)
+    entry.amount = -amount if entry.type == 'cash_adjustment' else amount
+    entry.date = returned.return_date
+    entry.notes = return_cash_description(returned)
+    entry.save(update_fields=['amount', 'date', 'notes'])
 
 # ── Automatic refunds ─────────────────────────────────────────────────────────
 #
