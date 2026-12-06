@@ -140,13 +140,33 @@ class LineTaxOnPurchasesTests(LineFixture):
         rows = listed["results"] if isinstance(listed, dict) else listed
         self.assertEqual(rows[0]["line_tax"], 10800)
 
-    def test_stock_cost_leaves_the_line_tax_out(self):
-        """As the invoice tax is on this branch: stock costs the price after
-        the line's discount. Tax joins stock cost with fix plan 5.2."""
+    def test_stock_cost_carries_the_line_tax(self):
+        """Fix plan 5.2: tax paid is part of the stock's cost. 90 after the
+        discount, plus 18% of the 1,000 before it (180) over 10 units."""
         InventoryItem.objects.get(product=self.brush).delete()
         self.purchase([{"product_id": self.brush.id, "quantity": 10, "unit_cost": 100,
                         "discount": TEN_OFF, "tax": EIGHTEEN}], status="R")
-        self.assertEqual(InventoryItem.objects.get(product=self.brush).unit_cost, 90)
+        self.assertAlmostEqual(InventoryItem.objects.get(product=self.brush).unit_cost, 108)
+
+    def test_each_line_keeps_its_own_tax_and_shares_only_the_invoice_tax(self):
+        """A taxed and an untaxed line of 1,000 each, with 1% on the invoice:
+        the 180 line tax stays on its line; the 20 invoice tax is split by value."""
+        from .utils import stock_unit_cost
+        self.client.post("/purchase-invoices/create-with-items/", {
+            "invoice_number": "PUR-MIX", "supplier": self.supplier.id,
+            "date_issued": "2026-11-09T12:00:00", "date_due": FAR_FUTURE,
+            "delivery": "2026-11-09", "status": "D", "notes": "",
+            "tax": {"value": 1, "type": "percentage"}, "project": None,
+            "items": [
+                {"product_id": self.brush.id, "quantity": 10, "unit_cost": 100, "tax": EIGHTEEN},
+                {"product_id": self.gallon.id, "quantity": 10, "unit_cost": 100},
+            ],
+        }, format="json")
+        invoice = PurchaseInvoice.objects.get(business=self.business)
+        taxed, plain = invoice.invoice_items.order_by("id")
+        self.assertEqual(invoice.total, 2000 + 180 + 20)
+        self.assertAlmostEqual(stock_unit_cost(taxed, invoice), 100 + 18 + 1)
+        self.assertAlmostEqual(stock_unit_cost(plain, invoice), 100 + 1)
 
     def test_what_is_owed_includes_the_line_tax(self):
         from accounts.utils import supplier_balance
