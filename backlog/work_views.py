@@ -23,7 +23,7 @@ from rest_framework.viewsets import GenericViewSet
 from audit.helpers import audited_bulk_create, audited_update
 from inventory.models import InventoryItem
 from inventory.serializers import derive_on_hand, validate_count_date
-from root.models import Location, ProductVariant
+from root.models import ProductVariant
 from root.new_records import create_customer, create_supplier, supplier_label
 from root.utils import get_active_business, local_date
 from sales.lines import display_extra_fields, field_labels
@@ -50,7 +50,6 @@ class StockLineSerializer(serializers.Serializer):
     """One line of a stock list. Only what the page can say."""
 
     product = serializers.IntegerField()
-    location = serializers.IntegerField(required=False, allow_null=True)
     quantity = serializers.IntegerField(required=False, allow_null=True, min_value=0)
     counted_at = serializers.DateField(required=False, allow_null=True)
     unit_price = serializers.FloatField(required=False, allow_null=True, min_value=0)
@@ -99,8 +98,7 @@ class BacklogWorkViewSet(GenericViewSet):
         submitting stay with the person doing the entry."""
         entry = (self.entries().filter(pk=pk)
                  .prefetch_related('outputs__sales_invoice__customer', 'outputs__purchase_invoice__supplier',
-                                   'outputs__product__unit', 'outputs__inventory_item__product__base',
-                                   'outputs__inventory_item__location')
+                                   'outputs__product__unit', 'outputs__inventory_item__product__base')
                  .first())
         if not entry:
             raise exceptions.NotFound()
@@ -423,9 +421,6 @@ class BacklogWorkViewSet(GenericViewSet):
         values = dict(serializer.validated_data)
         if values.get('quantity') is None:
             raise exceptions.ValidationError({'quantity': ['Enter the quantity counted.']})
-        location = values.get('location')
-        if location and not Location.objects.filter(pk=location, business_id=self.business().id).exists():
-            raise exceptions.ValidationError({'location': ['Pick a location from the list.']})
         return values
 
     def _row_changes(self, values, reserved=0):
@@ -433,8 +428,6 @@ class BacklogWorkViewSet(GenericViewSet):
         hand follows it (inventory.serializers.DERIVED_STOCK_FIELDS), and the
         count is dated (§8). `reserved` is the existing row's."""
         changes = {}
-        if 'location' in values:
-            changes['location_id'] = values['location']
         if values.get('quantity') is not None:
             changes['quantity'] = values['quantity']
             derive_on_hand(changes, reserved)

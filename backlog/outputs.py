@@ -49,7 +49,7 @@ def describe(output):
         row['variant_count'] = record.variants.count()
     elif kind == 'inventory_item':
         row['label'] = variant_label(record.product) if record.product_id else ''
-        row['detail'] = record.location.name if record.location_id else ''
+        row['detail'] = ''
     return row
 
 

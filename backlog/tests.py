@@ -73,7 +73,7 @@ class BacklogFixture(TestCase):
         cls.white = ProductVariant.objects.create(base=cls.paint, name='Sweet White', sku='BL-1')
         cls.stock = InventoryItem.objects.create(
             business=cls.business, inventory=cls.business.inventory_glance, product=cls.white,
-            location=cls.shop, quantity=50, quantity_on_hand=50, unit_price=2150, unit_cost=1800)
+            quantity=50, quantity_on_hand=50, unit_price=2150, unit_cost=1800)
         cls.typist = cls._entry_user('typist@example.com')
         cls.second = cls._entry_user('second@example.com')
 

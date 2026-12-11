@@ -99,11 +99,8 @@ class Inventory(models.Model):
 
 class InventoryItem(BaseItem):
     inventory = models.ForeignKey(Inventory, models.CASCADE, related_name='items')
-    location = models.ForeignKey(
-        Location, models.CASCADE, 
-        related_name='inventory_items', 
-        null=True, blank=True
-    )
+    # Where the units sit: LocationStock, and the default location holds the
+    # rest (inventory/locations.py). The old one-location label is gone.
     quantity_on_hand = models.IntegerField(default=0)
     quantity_reserved = models.IntegerField(default=0)
     unit_cost = models.FloatField(null=True, blank=True)
@@ -161,6 +158,13 @@ class InventoryCostEntry(models.Model):
         ('sale', 'Sold'),
         ('count', 'Stock count'),
         ('edit', 'Cost edited'),
+        # Units taken off when a location holding them is deleted
+        # (inventory/locations.py): quantity is negative, the cost unchanged.
+        ('write_off', 'Written off'),
+        # A count at a location other than the default: the units it found
+        # above (+) or below (-) the figure it held. The default's counts are
+        # 'count' rows, as before (plans/location-stock.md, 12).
+        ('location_count', 'Counted at a location'),
     ]
 
     business = models.ForeignKey(Business, models.CASCADE)
@@ -192,3 +196,89 @@ class InventoryCostEntry(models.Model):
 
     def __str__(self):
         return f"{self.inventory_item_id} {self.effective_date} {self.entry_type}"
+
+
+class LocationStock(models.Model):
+    """
+    Units of one stock row held at one location other than the business's
+    default (plans/location-stock.md).
+
+    The default location stores nothing: it holds the remainder, the stock
+    row's quantity less every row here. So everything that moves stock today
+    (purchases, sales, returns, counts, imports) changes only the total and
+    lands on the default, and only transfers and deleting a location write
+    here. A row never goes below 0, and a row that reaches 0 is deleted.
+    """
+    business = models.ForeignKey(Business, models.CASCADE)
+    inventory_item = models.ForeignKey(
+        InventoryItem, models.CASCADE, related_name='location_stock')
+    location = models.ForeignKey(Location, models.CASCADE, related_name='stock')
+    quantity = models.IntegerField(default=0)
+    # The day this location's figure was last counted. The default location's
+    # is the stock row's stock_counted_at.
+    counted_at = models.DateField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['inventory_item', 'location'],
+                                    name='one_location_stock_per_item'),
+            models.CheckConstraint(condition=models.Q(quantity__gte=0),
+                                   name='location_stock_not_negative'),
+        ]
+
+    def __str__(self):
+        return f"{self.quantity} x {self.inventory_item_id} @ {self.location_id}"
+
+
+class StockTransfer(models.Model):
+    """
+    Stock moved from one location to another. Dated the day it is made and
+    never another (owner, 11 Dec 2026). Moves no cost: a business has one
+    average cost per variant, wherever the units sit.
+
+    The locations' names are kept, so a transfer still reads after one of
+    its locations is deleted.
+    """
+    business = models.ForeignKey(Business, models.CASCADE, related_name='stock_transfers')
+    number = models.CharField(max_length=32)
+    date = models.DateField()
+    from_location = models.ForeignKey(
+        Location, models.SET_NULL, null=True, blank=True, related_name='+')
+    from_name = models.CharField(max_length=256)
+    to_location = models.ForeignKey(
+        Location, models.SET_NULL, null=True, blank=True, related_name='+')
+    to_name = models.CharField(max_length=256)
+    notes = models.TextField(blank=True, default='')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['business', 'number'],
+                                    name='one_transfer_number_per_business'),
+        ]
+
+    def __str__(self):
+        return f"{self.number} {self.from_name} -> {self.to_name}"
+
+
+class StockTransferItem(models.Model):
+    transfer = models.ForeignKey(StockTransfer, models.CASCADE, related_name='items')
+    # PROTECT: a stock row a transfer names can't be deleted out from under it.
+    inventory_item = models.ForeignKey(
+        InventoryItem, models.PROTECT, related_name='transfer_lines')
+    quantity = models.IntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['transfer', 'inventory_item'],
+                                    name='one_transfer_line_per_item'),
+            models.CheckConstraint(condition=models.Q(quantity__gt=0),
+                                   name='transfer_line_quantity_positive'),
+        ]
+
+    def __str__(self):
+        return f"{self.transfer_id}: {self.quantity} x {self.inventory_item_id}"

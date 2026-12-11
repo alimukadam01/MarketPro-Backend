@@ -548,8 +548,68 @@ class LocationViewSet(ModelViewSet):
             'business_id': business.id
         }
 
+    def destroy(self, request, *args, **kwargs):
+        """
+        Delete one location (plans/location-stock.md). What it holds is
+        removed from stock and written off; the default can't be deleted.
+        The screen shows delete-preview and asks for the name first.
+        """
+        from inventory.locations import LocationStockError, delete_location
+        location = self.get_object()
+        try:
+            delete_location(location, request.data.get('confirm_name'))
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except LocationStockError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(['GET'], detail=True, url_path='delete-preview', url_name='delete-preview')
+    def delete_preview(self, request, pk=None):
+        """What deleting this location removes from stock."""
+        from inventory.locations import delete_preview
+        business = get_active_business(request)
+        if not business:
+            return Response({'detail': 'No active business exists. Please contact admin.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            return Response(delete_preview(self.get_object()), status=status.HTTP_200_OK)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(['POST'], detail=True, url_path='make-default', url_name='make-default')
+    def make_default(self, request, pk=None):
+        """Make this the default location. No quantity moves."""
+        from inventory.locations import LocationStockError, make_default
+        business = get_active_business(request)
+        if not business:
+            return Response({'detail': 'No active business exists. Please contact admin.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            location = make_default(self.get_object())
+            return Response(LocationSerializer(location).data, status=status.HTTP_200_OK)
+        except LocationStockError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
     @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
     def bulk_delete(self, request):
+        """
+        Delete several locations that hold no stock. One holding stock, or
+        the default, is deleted on its own, with its warning.
+        """
+        from inventory.locations import locations_holding_stock
+        business = get_active_business(request)
+        if not business:
+            return Response({'detail': 'No active business exists. Please contact admin.'},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         location_ids = request.data.get('location_ids', [])
         if not location_ids:
@@ -558,7 +618,17 @@ class LocationViewSet(ModelViewSet):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            Location.objects.filter(id__in=location_ids).delete()
+            # This business's locations only.
+            locations = Location.objects.filter(business_id=business.id, id__in=location_ids)
+            blocked = locations_holding_stock(business.id, list(locations.values_list('id', flat=True)))
+            if blocked:
+                names = ', '.join(locations.filter(id__in=blocked).values_list('name', flat=True))
+                return Response({
+                    'detail': f'{names}: the default location, or holding stock. '
+                              'Delete these one at a time.'
+                }, status=status.HTTP_400_BAD_REQUEST)
+            for location in locations:
+                location.delete()
             return Response({
                 'detail': 'Success.'
             }, status=status.HTTP_200_OK)
