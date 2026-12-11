@@ -415,9 +415,19 @@ class Location(models.Model):
     name = models.CharField(max_length=256)
     address = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
+    # Where stock lands when nothing names a location: purchases, sales,
+    # returns, counts and imports all move the default (plans/location-stock.md).
+    # At most one per business; moved with inventory.locations.make_default.
     is_default = models.BooleanField(default=False)
 
     objects = LocationManager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['business'], condition=models.Q(is_default=True),
+                name='one_default_location_per_business'),
+        ]
 
     def __str__(self):
         return f"{self.name}"

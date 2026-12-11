@@ -2,9 +2,9 @@
 from django.db.models import F, Q
 from django_filters import rest_framework as filters
 
-from root.filter_ranges import number_range
+from root.filter_ranges import date_range, number_range
 
-from .models import InventoryItem
+from .models import InventoryItem, StockTransfer
 
 
 class InventoryItemFilter(filters.FilterSet):
@@ -16,14 +16,13 @@ class InventoryItemFilter(filters.FilterSet):
 
     # The base product: one pick covers all its variants.
     product = filters.NumberFilter(field_name='product__base')
-    location = filters.NumberFilter(field_name='location')
     stock_level = filters.ChoiceFilter(choices=STOCK_LEVELS, method='filter_stock_level')
     price_min, price_max = number_range('unit_price')
 
     class Meta:
         model = InventoryItem
         # The fields that were filterable before, unchanged for older clients.
-        fields = ['inventory__id', 'location__name', 'product__base__name', 'product__name', 'track_code']
+        fields = ['inventory__id', 'product__base__name', 'product__name', 'track_code']
 
     def filter_stock_level(self, queryset, name, value):
         """
@@ -41,3 +40,14 @@ class InventoryItemFilter(filters.FilterSet):
         if value == 'in_stock':
             return queryset.exclude(empty).exclude(low)
         return queryset
+
+
+class StockTransferFilter(filters.FilterSet):
+    """The transfers list: by date, and by either end."""
+    date_from, date_to = date_range('date')
+    from_location = filters.NumberFilter(field_name='from_location')
+    to_location = filters.NumberFilter(field_name='to_location')
+
+    class Meta:
+        model = StockTransfer
+        fields = []

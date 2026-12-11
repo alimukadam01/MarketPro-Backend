@@ -55,7 +55,6 @@ def createInventoryItemFromRestock(item, qty_field: str) -> 'InventoryItem':
         return InventoryItem.objects.create(
             business_id = data['business_id'],
             inventory_id = data['inventory_id'],
-            location_id = data['location_id'],
             product_id = data['product_id'],
             quantity = qty,
             quantity_on_hand = qty,
@@ -119,7 +118,6 @@ def update_inventory(instance, is_partially_received):
         to_create.append(InventoryItem(
             business_id = data['business_id'],
             inventory_id = data['inventory_id'],
-            location_id = data['location_id'],
             product_id = product_id,
             quantity = data[qty_field],
             track_code = data.get('track_code'),
@@ -426,7 +424,6 @@ def receive_into_stock(line, units, invoice):
         InventoryItem.objects.create(
             business_id=data['business_id'],
             inventory_id=data['inventory_id'],
-            location_id=data['location_id'],
             product_id=data['product_id'],
             quantity=units,
             quantity_on_hand=units,

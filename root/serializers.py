@@ -225,14 +225,20 @@ class SimpleCustomerSerializer(serializers.ModelSerializer):
 class LocationSerializer(serializers.ModelSerializer):
 
     business = serializers.PrimaryKeyRelatedField(read_only=True)
+    # Moved only with POST /locations/{id}/make-default/ (inventory/locations.py).
+    is_default = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = Location
-        fields = ['id', 'business', 'name', 'address', 'created_at']
+        fields = ['id', 'business', 'name', 'address', 'is_default', 'created_at']
 
     def create(self, validated_data):
+        # A business's first default: stock needs somewhere to land.
+        has_default = Location.objects.filter(
+            business_id=self.context['business_id'], is_default=True).exists()
         return Location.objects.create(
             business_id=self.context['business_id'],
+            is_default=not has_default,
             **validated_data
         )
 

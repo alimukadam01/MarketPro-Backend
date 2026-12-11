@@ -39,7 +39,7 @@ class InvoiceWorkflowTests(TestCase):
         for variant in (cls.white, cls.blue):
             InventoryItem.objects.create(
                 business=cls.business, inventory=cls.business.inventory_glance, product=variant,
-                location=cls.shop, quantity=50, quantity_on_hand=50, unit_price=1000, unit_cost=800)
+                quantity=50, quantity_on_hand=50, unit_price=1000, unit_cost=800)
 
     def setUp(self):
         self.client = APIClient()

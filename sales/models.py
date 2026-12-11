@@ -1114,15 +1114,9 @@ class PurchaseInvoiceItem(BaseItem):
         converts purchase invoice item into inventory item
         '''
 
-        try:
-            location = self.business.locations.get(is_default=True)
-        except Location.DoesNotExist:
-            location = None
-
         return {
             "business_id": self.business.id,
             "inventory_id": self.business.inventory_glance.id,
-            "location_id": location.id if location else None,
             "product_id": self.product.id,
             "quantity": self.quantity,
             "track_code": self.track_code,
