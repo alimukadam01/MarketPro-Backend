@@ -79,6 +79,7 @@ def movements_after(business_id, product_id, day, counted=None):
     """
     What has already moved this product's stock and is dated AFTER `day`:
     units sold, received and returned to inventory, and the net of the three.
+    (inventory/locations.default_movements_after adds transfers.)
 
     A count entered late (counted at closing, typed in next morning) is
     dated `day`, but anything recorded since has already moved the old

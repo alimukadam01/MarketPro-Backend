@@ -15,11 +15,16 @@ the invoices, so it is rebuilt whenever one of them changes:
     sale      units out; the line saves the average as its cost  (derived)
     count     a stock count: quantity set to the counted figure  (anchor)
     edit      the cost typed on the inventory item               (anchor)
+    write_off units taken off when a location holding them is
+              deleted; the average stays                         (anchor)
+    location_count  a count at a location other than the default:
+              the units found above or below its figure          (anchor)
 
 Anchors are what a person did; they are kept and only their figures are
 refreshed. Derived rows are deleted and written again on every rebuild.
 
-Same day: opening, purchases, returns, sales, then counts and edits. The
+Same day: opening, purchases, returns, sales, write-offs, location counts,
+then counts and edits. The
 average is never rounded while it is worked out; what is stored (the stock
 row's unit_cost, each sale line's unit_cost_at_sale and the history rows)
 is rounded to 2 decimals, half up.
@@ -38,9 +43,10 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
-ANCHOR_TYPES = ('opening', 'count', 'edit')
+ANCHOR_TYPES = ('opening', 'count', 'edit', 'write_off', 'location_count')
 DERIVED_TYPES = ('purchase', 'return', 'sale')
-SAME_DAY_ORDER = {'opening': 0, 'purchase': 1, 'return': 2, 'sale': 3, 'count': 4, 'edit': 5}
+SAME_DAY_ORDER = {'opening': 0, 'purchase': 1, 'return': 2, 'sale': 3, 'write_off': 4,
+                  'location_count': 5, 'count': 6, 'edit': 7}
 
 RECEIVED_PURCHASE_STATUSES = ('R', 'PR')
 NOT_A_SALE_STATUSES = ('D', 'X')
@@ -221,6 +227,10 @@ def walk(M, item):
                 effective_date=day, quantity=-payload.quantity, unit_cost=money2(average),
                 sales_invoice_item_id=payload.pk,
                 reference=payload.sales_invoice.invoice_number or ''), quantity, average))
+        elif kind in ('write_off', 'location_count'):
+            # Units out (stored negative) or in, at the average, which stays.
+            quantity += payload.quantity
+            rows.append(('anchor', payload, quantity, average))
         elif kind == 'count':
             quantity = payload.quantity
             rows.append(('anchor', payload, quantity, average))

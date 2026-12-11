@@ -63,7 +63,7 @@ class QueryCountTests(TestCase):
             product = Product.objects.create(business=b, name=f'Paint {i}', unit=self.unit)
             variant = ProductVariant.objects.create(base=product, name='White', sku=f'QC-{i}')
             InventoryItem.objects.create(
-                business=b, inventory=b.inventory_glance, product=variant, location=self.shop,
+                business=b, inventory=b.inventory_glance, product=variant,
                 quantity=50, quantity_on_hand=50, unit_price=1000, unit_cost=800)
 
             sale = SalesInvoice.objects.create(

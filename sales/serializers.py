@@ -1124,17 +1124,7 @@ class CompleteSalesInvoiceItemSerializer(SimpleSalesInvoiceItemSerializer):
 
 
 class RestockSerializer(serializers.Serializer):
-
-    location = serializers.PrimaryKeyRelatedField(
-        queryset=Location.objects.none())
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        business_id = self.context.get('business_id')
-        if business_id and self.fields.get('location'):
-            self.fields['location'].queryset = Location.objects.filter(
-                business_id=business_id)
+    # No location: stock lands on the default location (plans/location-stock.md).
 
     def save(self, **kwargs):
 
@@ -1168,7 +1158,6 @@ class RestockSerializer(serializers.Serializer):
             inventory_id=self.context['inventory_id'],
             business_id=self.context['business_id'],
             product_id=item.product.id,
-            location=self.validated_data['location'],
             quantity=item.quantity,
             track_code=item.track_code,
             notes=item.notes,
@@ -1179,7 +1168,6 @@ class RestockSerializer(serializers.Serializer):
         for item in inventory_items:
             invoice_item = invoice_items_map.get(item.product.id)
             if invoice_item:
-                item.location = self.validated_data['location']
                 item.quantity += invoice_item.quantity
                 item.quantity_on_hand += invoice_item.quantity
                 item.unit_cost = invoice_item.unit_cost
@@ -1188,7 +1176,7 @@ class RestockSerializer(serializers.Serializer):
         with transaction.atomic():
             audited_bulk_create(InventoryItem, new_inventory_items)
             audited_bulk_update(InventoryItem, inventory_items, [
-                'location', 'quantity', 'quantity_on_hand',
+                'quantity', 'quantity_on_hand',
                 'unit_cost', 'notes'
             ])
 

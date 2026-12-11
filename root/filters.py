@@ -142,7 +142,7 @@ GlobalSearch.set_models({
         'product__base__name', 'track_code', 'notes', 'unit_cost', 'quantity_received'
     ],
     InventoryItem: [
-        'id', 'location__name', 'product__name', 'product__base__name', 'track_code', 'unit_cost', 'unit_price'
+        'id', 'product__name', 'product__base__name', 'track_code', 'unit_cost', 'unit_price'
     ],
     ReturnedItem: [
         'id', 'invoice_item__sales_invoice__id', 'product__base__name', 'product__name'

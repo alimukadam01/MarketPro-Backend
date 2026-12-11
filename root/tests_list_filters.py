@@ -190,17 +190,14 @@ class TransactionFilterTests(ListFilterTests):
 
 class StockAndCatalogueFilterTests(ListFilterTests):
 
-    def test_stock_by_product_location_level_and_price(self):
-        shop = Location.objects.create(business=self.business, name="Shop")
-        store = Location.objects.create(business=self.business, name="Store")
+    def test_stock_by_product_level_and_price(self):
         inventory = self.business.inventory_glance
         out = InventoryItem.objects.create(business=self.business, inventory=inventory, product=self.white,
-                                           location=shop, quantity_on_hand=0, unit_price=100)
+                                           quantity_on_hand=0, unit_price=100)
         low = InventoryItem.objects.create(business=self.business, inventory=inventory, product=self.grey,
-                                           location=store, quantity_on_hand=3, reorder_level=5, unit_price=400)
+                                           quantity_on_hand=3, reorder_level=5, unit_price=400)
         url = f"/inventory/{inventory.id}/items/"
         self.assertEqual(self.ids(url, product=self.paint.id), {out.id})
-        self.assertEqual(self.ids(url, location=store.id), {low.id})
         self.assertEqual(self.ids(url, stock_level="out"), {out.id})
         self.assertEqual(self.ids(url, stock_level="low"), {low.id})
         self.assertEqual(self.ids(url, stock_level="in_stock"), set())

@@ -1,5 +1,7 @@
 from datetime import date
 
+from django.db.models import Count, ProtectedError, Sum
+
 from django.utils import timezone
 from rest_framework.viewsets import ModelViewSet, GenericViewSet, ReadOnlyModelViewSet
 from rest_framework.response import Response
@@ -9,13 +11,16 @@ from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import status
 from root.utils import get_active_business
 from root.models import BaseQuerySet, ProductVariant
-from sales.stock_rule import movements_after as stock_movements_after
-from .filters import InventoryItemFilter
+from .locations import default_location, default_movements_after
+from .filters import InventoryItemFilter, StockTransferFilter
 from .costing import SAME_DAY_ORDER as COST_ORDER
-from .models import Inventory, InventoryCostEntry, InventoryItem
-from .serializers import AvailableProductSerializer, InventoryItemCreateSerializer, InventoryItemSerializer, InventoryItemUpdateSerializer, InventorySerializer
+from .models import Inventory, InventoryCostEntry, InventoryItem, StockTransfer
+from .serializers import AvailableProductSerializer, InventoryItemCreateSerializer, InventoryItemDetailSerializer, InventoryItemSerializer, InventoryItemUpdateSerializer, InventorySerializer
+from .serializers import SimpleStockTransferSerializer, StockTransferSerializer, StockTransferWriteSerializer
 
-# Create your views here.
+# A stock row a transfer names can't be deleted (StockTransferItem PROTECT).
+ON_A_TRANSFER = ('This stock appears on a stock transfer. Delete those transfers first, '
+                 'then the stock row.')
 
 def cost_entry_row(entry):
     """One cost history row for the screen. The invoice ids let the screen
@@ -55,7 +60,7 @@ class InventoryItemsViewSet(ModelViewSet):
     filter_backends = [SearchFilter, DjangoFilterBackend]
     filterset_class = InventoryItemFilter
     search_fields = [
-        'id', 'location__name', 'product__base__name', 'product__name', 'track_code', 'unit_cost', 'unit_price'
+        'id', 'product__base__name', 'product__name', 'track_code', 'unit_cost', 'unit_price'
     ]
 
     def get_queryset(self):
@@ -87,7 +92,7 @@ class InventoryItemsViewSet(ModelViewSet):
             # per row: its business (BaseItemSerializer nests it), its
             # product's base and unit, and - prefetched - the base's variants
             # and the extra fields it asks for.
-            .select_related('business', 'product__base__unit', 'location')
+            .select_related('business', 'product__base__unit')
             .prefetch_related('product__base__variants', 'product__base__field_links__field')
             .order_by('product__base__name', 'product__name')
         )
@@ -100,7 +105,10 @@ class InventoryItemsViewSet(ModelViewSet):
         
         if method in ('PUT', 'PATCH'):
             return InventoryItemUpdateSerializer
-        
+
+        if self.action == 'retrieve':
+            return InventoryItemDetailSerializer
+
         return InventoryItemSerializer
 
     def get_serializer_context(self):
@@ -114,13 +122,19 @@ class InventoryItemsViewSet(ModelViewSet):
             'inventory_id': self.kwargs['inventory_pk']
         }
     
+    def destroy(self, request, *args, **kwargs):
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response({'detail': ON_A_TRANSFER}, status=status.HTTP_400_BAD_REQUEST)
+
     @action(['GET'], detail=True, url_path='movements-after', url_name='movements-after')
     def movements_after(self, request, inventory_pk=None, pk=None):
         """
-        What has already moved this stock and is dated after ?date= - the
-        figures the edit screen shows before the user decides whether to
-        carry them forward onto a count dated that day. The save recomputes
-        them, so this is a preview only.
+        What has already moved this stock at the default location and is
+        dated after ?date= - the figures the edit screen shows before the
+        user decides whether to carry them forward onto a count there dated
+        that day. The save recomputes them, so this is a preview only.
         """
         business = get_active_business(request)
         if not business:
@@ -137,8 +151,7 @@ class InventoryItemsViewSet(ModelViewSet):
 
         item = self.get_object()
         try:
-            moved = stock_movements_after(
-                business.id, item.product_id, day, counted=item.stock_counted_at)
+            moved = default_movements_after(item, day, default_location(business.id))
             return Response({'date': day.isoformat(), **moved}, status=status.HTTP_200_OK)
         except Exception as error:
             print(error)
@@ -252,7 +265,10 @@ class InventoryItemsViewSet(ModelViewSet):
             return Response({
                 'detail': 'Success.'
             }, status=status.HTTP_200_OK)
-        
+
+        except ProtectedError:
+            return Response({'detail': ON_A_TRANSFER}, status=status.HTTP_400_BAD_REQUEST)
+
         except Exception as error:
             print(error)
             return Response({
@@ -327,3 +343,145 @@ class InventoryKPIViewSet(GenericViewSet):
         }, status=status.HTTP_405_METHOD_NOT_ALLOWED)
     
  
+
+
+class StockTransferViewSet(ModelViewSet):
+    """
+    /stock-transfers/ (plans/location-stock.md). Create, edit and delete go
+    through inventory.locations, one database transaction each: a refusal
+    (a location that doesn't hold enough, a deleted location) changes
+    nothing and comes back as a 400 with the reason.
+    """
+    filter_backends = [SearchFilter, DjangoFilterBackend]
+    filterset_class = StockTransferFilter
+    search_fields = ['number', 'from_name', 'to_name', 'notes']
+
+    def get_queryset(self):
+        business = get_active_business(self.request)
+        if not business:
+            return StockTransfer.objects.none()
+        queryset = StockTransfer.objects.filter(business_id=business.id)
+        if self.action == 'list':
+            return (queryset
+                    .annotate(item_count=Count('items'), total_quantity=Sum('items__quantity'))
+                    .order_by('-date', '-id'))
+        return queryset.prefetch_related('items__inventory_item__product__base__unit').select_related('created_by')
+
+    def get_serializer_class(self):
+        if self.action == 'list':
+            return SimpleStockTransferSerializer
+        if self.request.method in ('POST', 'PUT', 'PATCH'):
+            return StockTransferWriteSerializer
+        return StockTransferSerializer
+
+    def get_serializer_context(self):
+        business = get_active_business(self.request)
+        if not business:
+            return {}
+        return {'business_id': business.id}
+
+    def _save(self, request, transfer=None):
+        from .locations import LocationStockError, save_transfer
+        business = get_active_business(request)
+        if not business:
+            return Response({'detail': 'No active business exists. Please contact admin.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        serializer = StockTransferWriteSerializer(data=request.data, context={'business_id': business.id})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            saved = save_transfer(
+                business.id, data['from_location'], data['to_location'],
+                [(line['inventory_item'], line['quantity']) for line in data['items']],
+                notes=data.get('notes', ''), transfer=transfer)
+        except LocationStockError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        saved = self.get_queryset().get(pk=saved.pk)
+        return Response(StockTransferSerializer(saved).data,
+                        status=status.HTTP_200_OK if transfer else status.HTTP_201_CREATED)
+
+    def create(self, request, *args, **kwargs):
+        return self._save(request)
+
+    def update(self, request, *args, **kwargs):
+        return self._save(request, transfer=self.get_object())
+
+    def partial_update(self, request, *args, **kwargs):
+        return Response({'detail': 'Send the whole transfer.'}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def destroy(self, request, *args, **kwargs):
+        from .locations import LocationStockError, delete_transfer
+        try:
+            delete_transfer(self.get_object())
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except LocationStockError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
+    def bulk_delete(self, request):
+        """Delete several transfers, all or none."""
+        from django.db import transaction
+        from .locations import LocationStockError, delete_transfer
+        business = get_active_business(request)
+        if not business:
+            return Response({'detail': 'No active business exists. Please contact admin.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        ids = request.data.get('transfer_ids', [])
+        if not ids:
+            return Response({'detail': 'Bad Request.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            with transaction.atomic():
+                # Newest first, so a later transfer is put back before the
+                # one it moved stock on from.
+                for transfer in (StockTransfer.objects.filter(business_id=business.id, pk__in=ids)
+                                 .order_by('-id')):
+                    delete_transfer(transfer)
+            return Response({'detail': 'Success.'}, status=status.HTTP_200_OK)
+        except LocationStockError as error:
+            return Response({'detail': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(['GET'], detail=False, url_path='holdings', url_name='holdings')
+    def holdings(self, request):
+        """
+        ?location=<id>: what each stock row holds there, for the transfer
+        form's variant picker and its "At <location>" column. Rows holding
+        nothing there are left out.
+        """
+        from root.models import Location
+        from root.search.labels import product_label
+        from .locations import holdings_at, unit_abbreviation
+        business = get_active_business(request)
+        if not business:
+            return Response({'detail': 'No active business exists. Please contact admin.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        location = Location.objects.filter(
+            business_id=business.id, pk=request.query_params.get('location') or 0).first()
+        if location is None:
+            return Response({'detail': 'Bad Request.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            held = holdings_at(location)
+            items = (InventoryItem.objects.filter(pk__in=held).select_related('product__base__unit')
+                     .order_by('product__base__name', 'product__name'))
+            return Response({
+                'location': location.pk,
+                'is_default': location.is_default,
+                'results': [{'inventory_item': item.pk, 'product': product_label(item.product),
+                             'unit': unit_abbreviation(item.product),
+                             'quantity': held[item.pk]} for item in items],
+            }, status=status.HTTP_200_OK)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
