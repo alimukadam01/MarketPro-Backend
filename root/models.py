@@ -320,14 +320,46 @@ class PersonDetails:
     @property
     def opening_balance(self):
         """
-        The person's opening balances that count on this role's khaata,
-        netted (accounts.models.OpeningNet), or None. Reads
+        The person's opening balances that count on this role's side of the
+        khaata, netted (accounts.models.OpeningNet), or None. Reads
         person.opening_balances, so prefetch it for a list.
         """
         from accounts.models import OpeningNet
-        kind = self._meta.model_name
         return OpeningNet.of(
-            row for row in self.person.opening_balances.all() if row.kind == kind)
+            row for row in self.person.opening_balances.all()
+            if row.pool_side == self.SIDE)
+
+
+class PartyRole(PersonDetails, models.Model):
+    """
+    What every role of a Person shares (khaata engine plan, section 3): the
+    link to its one person, the business, active or not, and its dates.
+
+    A role LINKS to the person rather than inheriting Person as a table:
+    table inheritance would give each role its own person row, so a firm
+    that is both customer and supplier would become two people with two
+    khaatas. Each role reads its person's details (PersonDetails) and says
+    which side of the person's khaata its documents sit on; the types it may
+    record are in accounts.khaata.types (owner = KIND).
+    """
+
+    # Set by each role.
+    KIND = None     # 'customer', 'supplier'
+    LABEL = None    # what the screens call it
+    SIDE = None     # 'receivable' | 'payable': where its documents sit
+
+    person = models.OneToOneField(
+        Person, models.CASCADE, related_name='%(class)s')
+    business = models.ForeignKey(
+        Business, models.CASCADE, related_name='%(class)ss')
+    # Off: kept with all its history, but no longer offered for new
+    # documents. A role is never deleted on its own (register R4, R13).
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        abstract = True
 
 
 class CustomerQuerySet(BaseQuerySet):
@@ -372,21 +404,15 @@ class CustomerManager(RoleManager):
                            name=WALK_IN_CUSTOMER_NAME, city_id=city_id)
 
 
-class Customer(PersonDetails, models.Model):
+class Customer(PartyRole):
     """
     The customer role of a Person: who sales invoices and projects name. Its
     details (name, phone, city...) are the person's.
     """
 
-    person = models.OneToOneField(
-        Person, models.CASCADE, related_name='customer')
-    business = models.ForeignKey(
-        Business, models.CASCADE, related_name='customers')
-    # Off: kept with all its history, but no longer offered for new sales
-    # documents. A role is never deleted on its own (register R4, R13).
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+    KIND = 'customer'
+    LABEL = 'Customer'
+    SIDE = 'receivable'
 
     objects = CustomerManager()
 
@@ -591,22 +617,20 @@ class SupplierManager(RoleManager):
         return self.get_queryset().for_business(business_id).count()
 
 
-class Supplier(PersonDetails, models.Model):
+class Supplier(PartyRole):
     """
     The supplier role of a Person: who purchase invoices and quotations name.
     Its details (name, business name, phone...) are the person's.
+
+    Suppliers had no date before People. Carried-over ones were given the
+    audit log's creation time, else their first purchase invoice's date, else
+    the day of the migration (register S6). updated_at came with the shared
+    role template; existing rows start at the migration's time.
     """
 
-    person = models.OneToOneField(
-        Person, models.CASCADE, related_name='supplier')
-    business = models.ForeignKey(
-        Business, models.CASCADE, related_name='suppliers')
-    # See Customer.is_active.
-    is_active = models.BooleanField(default=True)
-    # Suppliers had no date before People. Carried-over ones were given the
-    # audit log's creation time, else their first purchase invoice's date,
-    # else the day of the migration (register S6).
-    created_at = models.DateTimeField(auto_now_add=True)
+    KIND = 'supplier'
+    LABEL = 'Supplier'
+    SIDE = 'payable'
 
     objects = SupplierManager()
 

@@ -178,10 +178,10 @@ class TransactionFilterTests(ListFilterTests):
     def test_customer_supplier_and_amount(self):
         account = MoneyAccount.objects.create(business=self.business, name="Meezan", type="bank")
         receipt = Transaction.objects.create(business=self.business, account=account,
-                                             type="customer_receipt", amount=1200, date=self.today)
+                                             type="payment_received", amount=1200, date=self.today)
         PartyPayment.objects.create(business=self.business, customer=self.ali_1, transaction=receipt)
         paid = Transaction.objects.create(business=self.business, account=account,
-                                          type="supplier_payment", amount=8000, date=self.today)
+                                          type="payment_made", amount=8000, date=self.today)
         PartyPayment.objects.create(business=self.business, supplier=self.supplier, transaction=paid)
         self.assertEqual(self.ids("/transactions/", customer=self.ali_1.id), {receipt.id})
         self.assertEqual(self.ids("/transactions/", supplier=self.supplier.id), {paid.id})

@@ -11,10 +11,11 @@ from sales.models import (
     PurchaseInvoice, PurchaseReceipt, ReturnedItem, SalesInvoice, SalesInvoiceItem,
     SalesReceipt
 )
+from .khaata.sources import ROLES, role_model, role_on, sources_on
+from .khaata.types import OTHER_SIDE, PERSON, PERSON_PAYMENT, RECEIVABLE, SIDES, TYPES, types_where
 from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, PartyPayment, Transaction
 from .settlement import (
-    LABELS, Settlement, on_account_paid_on_issue_date, settle_parties,
-    settle_party, settle_people,
+    LABELS, Settlement, on_account_paid_on_issue_date, settle, settle_person,
 )
 
 
@@ -33,12 +34,13 @@ CLEARED_RECEIPT = (
 CLEARED_ONLY = ('C',)
 LIVE_ON_ACCOUNT = ('C', 'PEN')
 
-def party_effect_totals(business_id, party_filter, party, statuses=CLEARED_ONLY,
+def party_effect_totals(business_id, party_filter, side, statuses=CLEARED_ONLY,
                         money_only=False):
     """
-    One party's khaata rows that name no invoice (Transaction.PARTY_EFFECTS),
-    as (settles, adds): what takes debt off their balance - on-account
-    payments, credit notes - and what puts it back on - refunds, debit notes.
+    One side's khaata rows that name no document (accounts.khaata.types), as
+    (settles, adds): what takes debt off the side - person payments, credit
+    notes, recoveries - and what puts it back on - refunds, debit notes,
+    loans. `party_filter` narrows the PartyPayment rows (by person, say).
 
     `statuses` answers one of two different questions, and they need different
     answers - exactly as amount_paid and invoice_room differ on the invoice
@@ -53,7 +55,7 @@ def party_effect_totals(business_id, party_filter, party, statuses=CLEARED_ONLY,
     Notes are always cleared, so they only ever appear in the first. Pass
     money_only to leave them out entirely.
     """
-    types = Transaction.party_types(party, money_only=money_only)
+    types = Transaction.khaata_types(side, money_only=money_only)
     rows = (
         PartyPayment.objects
         .filter(business_id=business_id, transaction__status__in=statuses,
@@ -63,8 +65,7 @@ def party_effect_totals(business_id, party_filter, party, statuses=CLEARED_ONLY,
     )
     settles = adds = 0
     for row in rows:
-        _, effect, _ = Transaction.PARTY_EFFECTS[row['transaction__type']]
-        if effect == 'settles':
+        if TYPES[row['transaction__type']].effect == 'settles':
             settles += row['total'] or 0
         else:
             adds += row['total'] or 0
@@ -181,10 +182,14 @@ def _party_balance(business_id, kind, party, receipts):
     invoiced - paid against invoices - what settles + what adds
              + opening balance
 
-    "What settles" is on-account payments and credit notes; "what adds" is
-    refunds and debit notes (Transaction.PARTY_EFFECTS). A customer's sales
-    returns saved after the release settle too (fix plan 6.1), at their
-    value.
+    "What settles" is person payments and credit notes; "what adds" is
+    refunds and debit notes (accounts.khaata.types), all on the role's side.
+    A customer's sales returns saved after the release settle too (fix plan
+    6.1), at their value.
+
+    The role's documents are its side's only documents today, so this is the
+    person's whole side (plan R4). A role whose side gains a second source
+    (Services) has to add that source's documents here too.
 
     Three aggregates rather than a settlement pass, because list screens call
     this once per party. The engine's balance is the same figure by
@@ -194,13 +199,14 @@ def _party_balance(business_id, kind, party, receipts):
     cancelled invoice: that money was still received. The engine keeps it as
     credit for the same reason.
     """
-    # By person: the side also carries the person's loans and set-offs, which
-    # name no role (register #28). The types keep it to this side.
+    # By person: the side also carries the person's payments, loans and
+    # set-offs, which name no role (register #28). The types keep it to
+    # this side.
     party_filter = {'person_id': party.person_id}
     invoiced = party_invoiced(business_id, **{kind: party})
     paid = receipts.filter(CLEARED_RECEIPT).aggregate(
         total=Sum('amount'))['total'] or 0
-    settles, adds = party_effect_totals(business_id, party_filter, kind)
+    settles, adds = party_effect_totals(business_id, party_filter, party.SIDE)
 
     opening = getattr(party, 'opening_balance', None)
     opening_amount = opening.amount if opening else 0
@@ -242,60 +248,36 @@ def aging_buckets(business_id, customer):
     the oldest debts, each aged from its own date. The buckets always add up
     to the balance.
     """
-    return settle_party(business_id, 'customer', customer.id).aging()
+    return settle_person(business_id, customer.SIDE, customer.person_id).aging()
 
 
 def _khaata_sides(business_id):
     """
-    Every party's settled khaata, split by who owes whom (plan D10).
+    Every person's settled khaata, split by who owes whom (plan D10).
 
-    Receivables: customers who owe the business, and suppliers who owe it
-    (more credit than debt - a rebate, an advance). Payables: the mirror.
-    Four queries per party kind, however many parties.
+    Receivables: people whose Receivable side is in debt, and anyone whose
+    Payable side runs past zero (a rebate, an advance with a supplier).
+    Payables: the mirror. A row names the person, and their role on that side
+    when they have one; 'party_kind' is that side's role kind, as before.
+    A few queries per side, however many people.
     """
     receivable, payable = [], []
-    # select_related: each row reads its name and phone from the person.
-    kinds = (
-        ('customer', Customer.objects.filter(business_id=business_id)
-         .select_related('person')),
-        ('supplier', Supplier.objects.filter(business_id=business_id)
-         .select_related('person')),
-    )
-    for kind, parties in kinds:
-        settled = settle_parties(business_id, kind)
-        for party in parties:
-            khaata = settled.get(party.id)
-            if khaata is None:
-                continue
+    settled = {side: settle(business_id, side) for side in SIDES}
+    person_ids = set().union(*(found.keys() for found in settled.values()))
+    # select_related: each row reads the person's role on its side.
+    people = (Person.objects.filter(pk__in=person_ids)
+              .select_related(*ROLES).in_bulk())
+    for side, found in settled.items():
+        kind = role_on(side)[0]
+        for person_id, khaata in found.items():
+            person = people.get(person_id)
             balance = round(khaata.balance)
-            if balance == 0:
+            if person is None or balance == 0:
                 continue
-            owes_business = balance > 0 if kind == 'customer' else balance < 0
+            role = _role_or_none(person, kind)
+            owes_business = balance > 0 if side == RECEIVABLE else balance < 0
             row = {
-                'id': party.id,
-                'party_kind': kind,
-                'person_id': party.person_id,
-                'name': party.name,
-                'business_name': getattr(party, 'business_name', None),
-                'phone': party.phone,
-                'balance': abs(balance),
-                'aging': khaata.aging(),
-            }
-            (receivable if owes_business else payable).append(row)
-
-        # People with no role on this side whose loans or set-offs still put
-        # them on it - a lender who is neither customer nor supplier (#28).
-        # They have no role id; party_kind says which side the row is from.
-        loans_only = settle_people(business_id, kind)
-        people = Person.objects.in_bulk(list(loans_only))
-        for person_id, khaata in loans_only.items():
-            balance = round(khaata.balance)
-            if balance == 0 or person_id not in people:
-                continue
-            person = people[person_id]
-            owes_business = balance > 0 if kind == 'customer' else balance < 0
-            (receivable if owes_business else payable).append({
-                'id': None,
+                'id': role.id if role else None,
                 'party_kind': kind,
                 'person_id': person_id,
                 'name': person.name,
@@ -303,8 +285,17 @@ def _khaata_sides(business_id):
                 'phone': person.phone,
                 'balance': abs(balance),
                 'aging': khaata.aging(),
-            })
+            }
+            (receivable if owes_business else payable).append(row)
     return receivable, payable
+
+
+def _role_or_none(person, kind):
+    """The person's role of this kind, from select_related, or None."""
+    try:
+        return getattr(person, kind)
+    except role_model(kind).DoesNotExist:
+        return None
 
 
 def receivables(business_id):
@@ -336,38 +327,38 @@ def payables(business_id):
     return {'total': sum(row['balance'] for row in rows), 'parties': rows}
 
 
-def opening_balance_remaining(business_id, party, party_id, opening=None,
+def opening_balance_remaining(business_id, side, person_id, opening=None,
                               include_pending=False, settlement=None,
                               pending=None):
     """
-    What is still unsettled on ONE party's opening balance.
+    What is still unsettled on ONE person's opening balance on one side.
 
     Returns (opening_balance, settled, remaining); remaining is never negative,
-    and a party with no opening balance is (0, 0, 0).
+    and a person with no opening balance there is (0, 0, 0).
 
     The pool settles the opening balance before anything else (plan D5), so
-    "settled" is whatever of it the khaata's on-account payments and credit
-    notes have reached - read from the settlement, not summed separately.
+    "settled" is whatever of it the side's person payments and credit notes
+    have reached - read from the settlement, not summed separately.
 
-    include_pending=True also holds back on-account money sitting in a pending
+    include_pending=True also holds back pool money sitting in a pending
     cheque, which is what a payment picker must use - otherwise a cheque for
     the whole opening balance leaves it still on offer, and clearing the
     cheque after a second payment settles the same debt twice. A pending
     cheque would settle the opening balance first when it clears, so that is
-    where it is reserved. Leave it False for anything that reports what the
-    party owes.
+    where it is reserved. Leave it False for anything that reports what is
+    owed.
 
-    uncleared_opening_balances below calls this, and so does settleable_items,
-    so the party page and the dialog can never disagree. Pass `opening` when
-    the row is already in hand to save a query, and likewise `settlement` (the
-    party's settle_party result) and `pending` (its pending on-account money):
-    a list works them out for every party at once.
+    uncleared_opening_balances below calls this, and so does the settleable
+    items endpoint, so the person page and the dialog can never disagree. Pass
+    `opening` when the row is already in hand to save a query, and likewise
+    `settlement` (the side's settle_person result) and `pending` (its pending
+    pool money): a list works them out for every person at once.
     """
     if opening is None:
         opening = OpeningNet.of(
             PartyOpeningBalance.objects
-            .filter(business_id=business_id)
-            .of_role(party, party_id)
+            .filter(business_id=business_id, person_id=person_id)
+            .on_side(side)
         )
 
     if opening is None:
@@ -378,14 +369,14 @@ def opening_balance_remaining(business_id, party, party_id, opening=None,
         return opening_amount, 0, 0
 
     if settlement is None:
-        settlement = settle_party(business_id, party, party_id)
+        settlement = settle_person(business_id, side, person_id)
     remaining = settlement.opening_remaining()
     settled = opening_amount - remaining
     if include_pending:
         if pending is None:
             # By person, so a pending loan repayment is held back too.
             pending, _ = party_effect_totals(
-                business_id, {f'person__{party}__id': party_id}, party,
+                business_id, {'person_id': person_id}, side,
                 statuses=('PEN',), money_only=True,
             )
         settled += min(pending, remaining)
@@ -394,73 +385,74 @@ def opening_balance_remaining(business_id, party, party_id, opening=None,
     return opening_amount, round(settled), max(round(remaining), 0)
 
 
-def uncleared_opening_balances(business_id, party):
+def uncleared_opening_balances(business_id, side):
     """
-    Parties whose pre-MarketPro opening balance has not been settled yet, with
-    what is left on it.
+    People whose pre-MarketPro opening balance on this side has not been
+    settled yet, with what is left on it.
 
     Deliberately NOT the same figure as payables()/receivables(). Those are the
-    whole relationship - invoices included. This is only the balance carried
-    across from the paper khaata at onboarding. The khaata's pool (on-account
+    whole relationship - documents included. This is only the balance carried
+    across from the paper khaata at onboarding. The side's pool (person
     payments, credit notes, a credit opening balance, overpayments) settles it
     before anything else, so:
 
         remaining = opening balance - what the pool has reached of it
 
-    party is 'customer' or 'supplier'.
+    Each row names the person, and their role on this side when they have one.
     """
     rows = []
     total = 0
 
-    # Each role's openings on its own khaata, netted; only what comes out
-    # owed is an opening balance to clear.
-    Role = Customer if party == 'customer' else Supplier
-    by_role = defaultdict(list)
+    # Each person's openings on this side, netted; only what comes out owed
+    # is an opening balance to clear.
+    by_person = defaultdict(list)
     for row in (PartyOpeningBalance.objects
-                .filter(business_id=business_id, kind=party,
-                        **{f'person__{party}__isnull': False})
-                .annotate(_role=F(f'person__{party}__id'))):
-        by_role[row._role].append(row)
-    nets = {role_id: OpeningNet.of(found) for role_id, found in by_role.items()}
-    nets = {role_id: net for role_id, net in nets.items() if net.amount > 0}
-    roles = Role.objects.filter(pk__in=list(nets)).select_related('person')
-    openings = [(role, nets[role.id]) for role in roles]
-    party_ids = list(nets)
-    settlements = settle_parties(business_id, party, party_ids)
-    # By person (then back to the role), so a pending loan repayment is
-    # held back with the rest of the person's pending money on this side.
+                .filter(business_id=business_id).on_side(side)):
+        by_person[row.person_id].append(row)
+    nets = {person_id: OpeningNet.of(found) for person_id, found in by_person.items()}
+    nets = {person_id: net for person_id, net in nets.items() if net.amount > 0}
+    kind = role_on(side)[0]
+    people = (Person.objects.filter(pk__in=list(nets))
+              .select_related(*ROLES).order_by('id'))
+    person_ids = list(nets)
+    settlements = settle(business_id, side, person_ids)
+    # By person, so a pending loan repayment is held back with the rest of
+    # the person's pending money on this side.
     pending_payment = {
-        row[f'person__{party}__id']: row['total'] or 0
+        row['person_id']: row['total'] or 0
         for row in PartyPayment.objects
         .filter(business_id=business_id, transaction__status='PEN',
-                transaction__type__in=Transaction.party_types(
-                    party, 'settles', money_only=True),
-                **{f'person__{party}__id__in': party_ids})
-        .values(f'person__{party}__id')
+                transaction__type__in=Transaction.khaata_types(
+                    side, 'settles', money_only=True),
+                person_id__in=person_ids)
+        .values('person_id')
         .annotate(total=Sum('transaction__amount'))
     }
 
-    for who, opening in openings:
-        settlement = settlements.get(who.id) or Settlement(party, who.id)
+    for person in people:
+        opening = nets[person.id]
+        settlement = settlements.get(person.id) or Settlement(side, person.id)
 
         # This is a payment PICKER, so `balance` is what can still be
         # allocated, not what is still owed. A pending cheque has claimed its
         # share already; offering it again would settle the same debt twice.
         opening_amount, settled, owed = opening_balance_remaining(
-            business_id, party, who.id, opening=opening, settlement=settlement)
+            business_id, side, person.id, opening=opening, settlement=settlement)
         _, claimed, remaining = opening_balance_remaining(
-            business_id, party, who.id, opening=opening, include_pending=True,
-            settlement=settlement, pending=pending_payment.get(who.id, 0))
+            business_id, side, person.id, opening=opening, include_pending=True,
+            settlement=settlement, pending=pending_payment.get(person.id, 0))
 
         if remaining <= 0:
             continue
 
+        role = _role_or_none(person, kind)
         total += remaining
         rows.append({
-            'id': who.id,
-            'name': who.name,
-            'business_name': getattr(who, 'business_name', None),
-            'phone': who.phone,
+            'id': role.id if role else None,
+            'person_id': person.id,
+            'name': person.name,
+            'business_name': person.business_name,
+            'phone': person.phone,
             'opening_balance': opening_amount,
             'settled': settled,
             'owed': owed,
@@ -490,140 +482,48 @@ def _walk_key(row):
     return (row['date'], row.get('_order', 2), row['_seq'])
 
 
-def _side_rows(business_id, kind, role, person):
+def _side_rows(business_id, side, person):
     """
-    One khaata of a person, unsorted: their opening balances on it,
-    invoices and invoice payments (when they have the role), and every money
-    row of this side naming the person - on-account payments, notes,
-    refunds, loans and set-offs. Naam is what puts the side up; jama what
-    brings it down.
+    One side of a person's khaata, unsorted: their opening balances that net
+    on it, every document of every source on the side with its own payments
+    and returns, and every money row of this side naming the person - person
+    payments, notes, refunds, loans and set-offs. Naam is what puts the side
+    up; jama what brings it down.
+
+    Each row carries `role`: the role its document or type belongs to, or
+    'person' for openings, person payments, loans and set-offs. Hidden on
+    the screens for now (plan, Screens).
     """
     rows = []
-    # The person's opening balances that count on this khaata: one row each,
+    # The person's opening balances that net on this side: one row each,
     # an advance (a Payable opening of a customer, say) as jama.
     openings = PartyOpeningBalance.objects.filter(
-        business_id=business_id, person_id=person.id, kind=kind)
+        business_id=business_id, person_id=person.id).on_side(side)
     for opening in openings:
         signed = opening.signed_amount
         rows.append({
             'date': opening.as_of_date.isoformat(),
             '_seq': '',
             '_order': WALK_ORDER['opening'],
+            'role': PERSON,
             'description': 'Opening balance',
             'reference': None,
             'naam': signed if signed > 0 else 0,
             'jama': -signed if signed < 0 else 0,
         })
 
-    if role is not None and kind == 'customer':
-        invoices = (
-            SalesInvoice.objects
-            .filter(business_id=business_id, customer_id=role.id)
-            .exclude(status__in=NOT_A_DEBT_SALES_STATUSES)
-        )
-        for invoice in invoices:
-            rows.append({
-                'date': local_date(invoice.date_issued).isoformat()
-                if invoice.date_issued else None,
-                '_seq': invoice.created_at.isoformat(),
-                '_order': WALK_ORDER['invoice'],
-                '_invoice': f's{invoice.id}',
-                'description': 'Sales invoice',
-                'reference': invoice.invoice_number or str(invoice.id),
-                'naam': invoice.total or 0,
-                'jama': 0,
-            })
+    for source in sources_on(side):
+        rows.extend(_source_rows(business_id, source, person))
 
-        receipts = SalesReceipt.objects.filter(
-            sales_invoice__business_id=business_id,
-            sales_invoice__customer_id=role.id,
-        ).filter(CLEARED_RECEIPT).select_related(
-            'sales_invoice', 'transaction_record')
-        for receipt in receipts:
-            rows.append({
-                'date': receipt_date(receipt).isoformat(),
-                '_seq': receipt.created_at.isoformat(),
-                '_order': WALK_ORDER['payment'],
-                # The invoice this payment names (fix plan 4, rule 2).
-                '_for': f's{receipt.sales_invoice_id}',
-                'description': 'Payment received',
-                'reference': receipt.sales_invoice.invoice_number
-                or str(receipt.sales_invoice_id),
-                'naam': 0,
-                'jama': receipt.amount or 0,
-            })
-
-        # Sales returns, on their own date (fix plan 6.1): a Credit. One from
-        # an invoice names it, so the walk takes it as that invoice's own,
-        # like its payments.
-        returns = (ReturnedItem.objects.counting().with_value()
-                   .filter(business_id=business_id, customer_id=role.id)
-                   .select_related('invoice_item__sales_invoice'))
-        for returned in returns:
-            invoice = returned.invoice_item.sales_invoice if returned.invoice_item else None
-            row = {
-                'date': returned.return_date.isoformat(),
-                '_seq': returned.created_at.isoformat(),
-                '_order': WALK_ORDER['sales_return'],
-                'description': LABELS['sales_return'],
-                'reference': ((invoice.invoice_number or str(invoice.id)) if invoice
-                              else f'Return #{returned.id}'),
-                'naam': 0,
-                'jama': returned.amount or 0,
-            }
-            if invoice is not None:
-                row['_for'] = f's{invoice.id}'
-            rows.append(row)
-
-    if role is not None and kind == 'supplier':
-        invoices = (
-            PurchaseInvoice.objects
-            .filter(business_id=business_id, supplier_id=role.id)
-            .exclude(status__in=NOT_A_DEBT_PURCHASE_STATUSES)
-        )
-        for invoice in invoices:
-            rows.append({
-                # date_issued, not created_at: a backdated purchase has to sit
-                # on the day it happened, the same way the sales branch above
-                # dates its invoices, or the khaata and the purchase targets
-                # disagree about which period an invoice belongs to.
-                'date': local_date(invoice.date_issued).isoformat()
-                if invoice.date_issued else None,
-                '_seq': invoice.created_at.isoformat(),
-                '_order': WALK_ORDER['invoice'],
-                '_invoice': f'p{invoice.id}',
-                'description': 'Purchase invoice',
-                'reference': invoice.invoice_number or str(invoice.id),
-                'naam': invoice.total or 0,
-                'jama': 0,
-            })
-
-        receipts = PurchaseReceipt.objects.filter(
-            purchase_invoice__business_id=business_id,
-            purchase_invoice__supplier_id=role.id,
-        ).filter(CLEARED_RECEIPT).select_related(
-            'purchase_invoice', 'transaction_record')
-        for receipt in receipts:
-            rows.append({
-                'date': receipt_date(receipt).isoformat(),
-                '_seq': receipt.created_at.isoformat(),
-                '_order': WALK_ORDER['payment'],
-                '_for': f'p{receipt.purchase_invoice_id}',
-                'description': 'Payment made',
-                'reference': receipt.purchase_invoice.invoice_number
-                or str(receipt.purchase_invoice_id),
-                'naam': 0,
-                'jama': receipt.amount or 0,
-            })
-
-    # Everything that names no invoice, by person, so loans and set-offs are
-    # here whatever roles the person has. A payment, credit note, recovery or
-    # set-off lowers this side; a refund, debit note or loan raises it.
+    # Everything that names no document, by person, so payments, loans and
+    # set-offs are here whatever roles the person has. A payment, credit
+    # note, recovery or set-off lowers this side; a refund, debit note or
+    # loan raises it.
     descriptions = {
-        t: (LABELS[entry_kind], 'jama' if effect == 'settles' else 'naam',
-            WALK_ORDER.get(entry_kind, 2))
-        for t, (p, effect, entry_kind) in Transaction.PARTY_EFFECTS.items()
-        if p == kind
+        t: (LABELS[TYPES[t].kind],
+            'jama' if TYPES[t].effect == 'settles' else 'naam',
+            WALK_ORDER.get(TYPES[t].kind, 2))
+        for t in types_where(side=side)
     }
     on_account = PartyPayment.objects.filter(
         business_id=business_id, transaction__status='C',
@@ -631,18 +531,94 @@ def _side_rows(business_id, kind, role, person):
     ).select_related('transaction')
     for payment in on_account:
         txn = payment.transaction
-        description, side, order = descriptions[txn.type]
+        description, column, order = descriptions[txn.type]
         rows.append({
             'date': txn.date.isoformat(),
             '_seq': payment.created_at.isoformat(),
             '_order': order,
+            'role': TYPES[txn.type].owner,
             'description': description,
             'reference': txn.set_off_reference or txn.reference,
-            'naam': txn.amount if side == 'naam' else 0,
-            'jama': txn.amount if side == 'jama' else 0,
+            'naam': txn.amount if column == 'naam' else 0,
+            'jama': txn.amount if column == 'jama' else 0,
         })
 
     return [row for row in rows if row['date']]
+
+
+def _source_rows(business_id, source, person):
+    """
+    One source's documents of this person, each document's own cleared
+    payments, and (for sales invoices) its returns, as khaata rows.
+    """
+    rows = []
+    Document = source.model
+    documents = (
+        Document.objects
+        .filter(business_id=business_id, **{source.person_path: person.id})
+        .exclude(status__in=Document.CANCELLED_STATUSES + Document.DRAFT_STATUSES)
+    )
+    for document in documents:
+        rows.append({
+            # date_issued, not created_at: a backdated document has to sit on
+            # the day it happened, or the khaata and the targets disagree
+            # about which period it belongs to.
+            'date': local_date(document.date_issued).isoformat()
+            if document.date_issued else None,
+            '_seq': document.created_at.isoformat(),
+            '_order': WALK_ORDER['invoice'],
+            '_invoice': f'{source.prefix}{document.id}',
+            'role': source.role,
+            'description': source.label,
+            'reference': document.invoice_number or str(document.id),
+            'naam': document.total or 0,
+            'jama': 0,
+        })
+
+    link = source.receipt_link
+    receipts = source.receipt_model.objects.filter(
+        **{f'{link}__business_id': business_id,
+           f'{link}__{source.person_path}': person.id},
+    ).filter(CLEARED_RECEIPT).select_related(link, 'transaction_record')
+    for receipt in receipts:
+        document = getattr(receipt, link)
+        rows.append({
+            'date': receipt_date(receipt).isoformat(),
+            '_seq': receipt.created_at.isoformat(),
+            '_order': WALK_ORDER['payment'],
+            # The document this payment names (fix plan 4, rule 2).
+            '_for': f'{source.prefix}{document.id}',
+            'role': source.role,
+            'description': source.receipt_label,
+            'reference': document.invoice_number or str(document.id),
+            'naam': 0,
+            'jama': receipt.amount or 0,
+        })
+
+    if source.has_returns:
+        # Sales returns, on their own date (fix plan 6.1): a Credit. One from
+        # an invoice names it, so the walk takes it as that invoice's own,
+        # like its payments.
+        returns = (ReturnedItem.objects.counting().with_value()
+                   .filter(business_id=business_id, customer__person_id=person.id)
+                   .select_related('invoice_item__sales_invoice'))
+        for returned in returns:
+            invoice = returned.invoice_item.sales_invoice if returned.invoice_item else None
+            row = {
+                'date': returned.return_date.isoformat(),
+                '_seq': returned.created_at.isoformat(),
+                '_order': WALK_ORDER['sales_return'],
+                'role': source.role,
+                'description': LABELS['sales_return'],
+                'reference': ((invoice.invoice_number or str(invoice.id)) if invoice
+                              else f'Return #{returned.id}'),
+                'naam': 0,
+                'jama': returned.amount or 0,
+            }
+            if invoice is not None:
+                row['_for'] = f'{source.prefix}{invoice.id}'
+            rows.append(row)
+    return rows
 
 
 # Debit and Credit, the way the books put them (fix plan 3.1). Naam is what
@@ -713,10 +689,9 @@ def party_ledger(business_id, customer=None, supplier=None,
     order, with a running balance - plus the person's loans and set-offs on
     that side. Naam is what they owe; jama is what they have paid.
     """
-    kind = 'customer' if customer else 'supplier'
     role = customer or supplier
-    rows = _rounded_running(_side_rows(business_id, kind, role, role.person))
-    return _finish_ledger(rows, date_from, date_to, side=NATURAL_SIDE[kind])
+    rows = _rounded_running(_side_rows(business_id, role.SIDE, role.person))
+    return _finish_ledger(rows, date_from, date_to, side=role.SIDE)
 
 
 def _rounded_running(rows):
@@ -740,10 +715,6 @@ def _rounded_running(rows):
     return rows
 
 
-# The khaata's sides by their People names (register #27).
-SIDE_KINDS = {'receivable': 'customer', 'payable': 'supplier'}
-
-
 def person_ledger(business_id, person, side='both', date_from=None, date_to=None):
     """
     A person's khaata (register #25), by the person's two sides: side=
@@ -751,8 +722,8 @@ def person_ledger(business_id, person, side='both', date_from=None, date_to=None
     'both' gives every row tagged with its side and a running balance per
     side.
 
-    The sides are the person's, not the roles'. Each role's rows run on that
-    role's khaata, and whatever takes it below zero is on the other side: a
+    Each side's rows run on that side, and whatever takes it below zero is
+    on the other side: a
     customer who pays 15,000 against 10,000 owed shows the payment as 10,000
     on Receivable and 5,000 on Payable (the advance), and the next sale uses
     the advance up there first. So neither side's running balance goes
@@ -761,41 +732,37 @@ def person_ledger(business_id, person, side='both', date_from=None, date_to=None
     in two parts.
     """
     rows = _person_side_rows(business_id, person)
-    if side in SIDE_KINDS:
+    if side in SIDES:
         rows = [row for row in rows if row.pop('side') == side]
         return _finish_ledger(rows, date_from, date_to, side=side)
-    return _finish_ledger(rows, date_from, date_to, sides=list(SIDE_KINDS))
-
-
-NATURAL_SIDE = {kind: side for side, kind in SIDE_KINDS.items()}
-OTHER_SIDE = {'receivable': 'payable', 'payable': 'receivable'}
+    return _finish_ledger(rows, date_from, date_to, sides=list(SIDES))
 
 
 def _person_side_rows(business_id, person):
     """
     Every khaata row of the person, put on the side it moves. Walks each
-    role's khaata in date order with its signed running balance: the part of
-    a row that moves the balance on the role's own side stays there, and the
+    side in date order with its signed running balance: the part of a row
+    that moves the balance on its own side stays there, and the
     part past zero goes to the other side, marked as the advance it makes or
     uses. A row that does both appears twice, once per side, with the same
     date and reference.
 
     An invoice takes all its own payments first (owner's rule, 27 Nov 2026),
-    as the settlement does: the part its payments will cover waits on the
-    role's own side for them and never touches an advance. Only what they
+    as the settlement does: the part its payments will cover waits on its
+    own side for them and never touches an advance. Only what they
     leave unpaid is open to the advance. So a customer with an advance who
     pays an invoice separately keeps the advance, with no advance rows.
 
     Amounts are whole rupees: each part is how far the row moves the ROUNDED
     running balance (see _rounded_running), so each side closes on exactly
-    the card's figure, which rounds each role's balance once.
+    the card's figure, which rounds each side's balance once.
     """
-    from root.people import role_of
-
+    type_labels = dict(Transaction.TYPE_CHOICES)
     out = []
-    for kind, own in NATURAL_SIDE.items():
+    for own in SIDES:
         other = OTHER_SIDE[own]
-        rows = _side_rows(business_id, kind, role_of(person, kind), person)
+        payment_label = type_labels[PERSON_PAYMENT[own]]
+        rows = _side_rows(business_id, own, person)
         rows.sort(key=_walk_key)
         invoice_dates = {row['_invoice']: row['date']
                          for row in rows if row.get('_invoice')}
@@ -820,8 +787,8 @@ def _person_side_rows(business_id, person):
         # total, like the balance below.
         held = {}
         held_as = {}
-        # balance: the role's khaata less what invoices hold for their own
-        # payments (waiting); waiting sits on the role's own side.
+        # balance: the side less what invoices hold for their own payments
+        # (waiting); waiting sits on this side.
         balance = 0
         waiting = 0
         waits_for = {}
@@ -832,10 +799,10 @@ def _person_side_rows(business_id, person):
         advances = []
 
         def source_of(row, label):
-            """'Customer Payment of 01/03/2026 (RCPT-9)', say."""
+            """'Payment Received of 01/03/2026 (RCPT-9)', say."""
             base = label.split(' · ')[0]
             if base == LABELS['payment']:
-                base = 'Customer Payment' if kind == 'customer' else 'Supplier Payment'
+                base = payment_label
             day = row['date']
             text = f'{base} of {day[8:10]}/{day[5:7]}/{day[:4]}'
             return f"{text} ({row['reference']})" if row.get('reference') else text
@@ -860,7 +827,7 @@ def _person_side_rows(business_id, person):
             return max(balance, 0) + waiting, max(-balance, 0)
 
         def walk(row, change, description, past_zero=None, wait=0):
-            """Move the role's balance; put each part on the side it moves."""
+            """Move the side's balance; put each part on the side it moves."""
             nonlocal balance, waiting
             own_before, other_before = sides()
             balance += change
@@ -877,7 +844,7 @@ def _person_side_rows(business_id, person):
                 # the part the advance didn't cover.
                 out.append(_part_row(row, own, own_part - other_part, description))
                 # The invoice is in the reference, so the rows name only the
-                # advance: "Advance applied · Customer Payment of 01/03/2026".
+                # advance: "Advance applied · Payment Received of 01/03/2026".
                 for source, used in use_advances(-other_part):
                     origin = f' · {source}' if source else ''
                     out.append(_part_row(
@@ -1112,10 +1079,10 @@ def daily_summary(business_id, day, date_to=None):
     named_later = Transaction.objects.sale_payments_after_issue(
         business_id, day, date_to)
     on_account_same_day = on_account_paid_on_issue_date(
-        business_id, 'customer', day, date_to)
+        business_id, 'sales_invoice', day, date_to)
     cash_sales = (totals.get('sale_payment', 0) - named_later
                   + on_account_same_day)
-    udhaar_recovered = (totals.get('customer_receipt', 0) - on_account_same_day
+    udhaar_recovered = (totals.get('payment_received', 0) - on_account_same_day
                         + named_later)
 
     cheques_due = [
@@ -1166,7 +1133,7 @@ def daily_summary(business_id, day, date_to=None):
             # Legacy salary_payment rows keep counting, so history is unchanged.
             'expenses': totals.get('expense', 0) - salary_expenses,
             'supplier_payments': (
-                totals.get('supplier_payment', 0)
+                totals.get('payment_made', 0)
                 + totals.get('purchase_payment', 0)
             ),
             'salaries': totals.get('salary_payment', 0) + salary_expenses,

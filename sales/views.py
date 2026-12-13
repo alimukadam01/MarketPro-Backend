@@ -1,5 +1,6 @@
 from calendar import monthrange
-from datetime import datetime
+from collections import defaultdict
+from datetime import datetime, timedelta
 
 from django.db import transaction
 from django.db.models import Avg, Count, F, Sum
@@ -21,6 +22,8 @@ from root.periods import (
 from root.utils import get_active_business
 from inventory.models import InventoryItem
 from accounts.models import PartyPayment, Transaction
+from accounts.money import money_trend_rows, purchase_money, sales_money
+from accounts.khaata.types import RECEIVABLE
 from accounts.settlement import attach_settlement
 from accounts.utils import month_bounds, payables
 from .filters import (
@@ -278,23 +281,31 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
         live = self.filter_queryset(self.get_queryset()).exclude(
             status__in=PurchaseInvoice.CANCELLED_STATUSES)
         figures = live.aggregate(invoiced=Sum('total'), count=Count('id'))
+        money = self._money_paid(request, business, start, end)
 
         return Response({
             'purchases_invoiced': round(figures['invoiced'] or 0),
             'invoices_raised': figures['count'],
-            'payments_made': round(self._money_paid(request, business, start, end)),
+            'payments_made': money['money'],
+            'advances_paid': money['advances'],
+            'loans_repaid': money['loans'],
             'filtered': is_filtered(request),
             'period': period_payload(period, start, end),
         }, status=status.HTTP_200_OK)
 
     def _money_paid(self, request, business, start, end):
-        # Unfiltered, this is all money paid for purchases in the period, on
-        # account included - the figure the old card showed. A search or a
-        # filter selects invoices, and money paid on account names none, so
-        # then only payments against the matching invoices can count.
+        # Unfiltered: money paid in the period, split by what it settled
+        # (accounts.money). A Payment Made that has settled no purchase yet is
+        # an advance; one that settled a loan counts under loans. A search or
+        # a filter selects invoices, and an advance or a loan names none, so
+        # then only payments against the matching invoices can count, and the
+        # other two figures are left out.
         if not is_filtered(request):
-            return Transaction.objects.money_for_types(
-                business.id, Transaction.PURCHASE_MONEY_TYPES, start, end)
+            return purchase_money(business.id, start, end).as_dict()
+        return {'money': round(self._named_money_paid(business, start, end)),
+                'advances': None, 'loans': None}
+
+    def _named_money_paid(self, business, start, end):
         matched = self.filter_queryset_without_period(self.get_queryset())
         money = Transaction.objects.filter(
             business_id=business.id,
@@ -549,9 +560,7 @@ class PurchasesKPIViewSet(GenericViewSet):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             month_start, month_end = month_bounds()
-            total_purchases = Transaction.objects.money_for_types(
-                business.id, Transaction.PURCHASE_MONEY_TYPES,
-                month_start, month_end)
+            total_purchases = purchase_money(business.id, month_start, month_end).money
             return Response({
                 "total_purchases": total_purchases
             }, status=status.HTTP_200_OK)
@@ -605,8 +614,7 @@ class PurchasesKPIViewSet(GenericViewSet):
                     'detail': 'No active business exists. Please contact admin.'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            total_purchases = Transaction.objects.money_for_types(
-                business.id, Transaction.PURCHASE_MONEY_TYPES)
+            total_purchases = purchase_money(business.id).money
             return Response({
                 "total_purchases": total_purchases
             }, status=status.HTTP_200_OK)
@@ -727,19 +735,27 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
             'invoices_raised': figures['count'],
             'items_sold': items or 0,
             'average_order_value': round(figures['average'] or 0),
-            'payments_received': round(self._money_received(request, business, start, end)),
+            **self._money_received(request, business, start, end),
             'filtered': is_filtered(request),
             'period': period_payload(period, start, end),
         }, status=status.HTTP_200_OK)
 
     def _money_received(self, request, business, start, end):
-        # Unfiltered, this is all money received for sales in the period,
-        # khaata receipts included - the figure the old card showed. A search
-        # or a filter selects invoices, and a khaata receipt names none, so
-        # then only payments against the matching invoices can count.
+        # Unfiltered: money received in the period, split by what it settled
+        # (accounts.money). A Payment Received that has settled no sale yet is
+        # an advance; one that settled a loan counts under loans. A search or
+        # a filter selects invoices, and an advance or a loan names none, so
+        # then only payments against the matching invoices can count, and the
+        # other two figures are left out.
         if not is_filtered(request):
-            return Transaction.objects.money_for_types(
-                business.id, Transaction.SALES_MONEY_TYPES, start, end)
+            money = sales_money(business.id, start, end).as_dict()
+            return {'payments_received': money['money'],
+                    'advances_received': money['advances'],
+                    'loans_recovered': money['loans']}
+        return {'payments_received': round(self._named_money_received(business, start, end)),
+                'advances_received': None, 'loans_recovered': None}
+
+    def _named_money_received(self, business, start, end):
         matched = self.filter_queryset_without_period(self.get_queryset())
         money = Transaction.objects.filter(
             business_id=business.id,
@@ -1155,8 +1171,7 @@ class SalesKPIViewSet(GenericViewSet):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             today = timezone.localdate()
-            total_sales = Transaction.objects.money_for_types(
-                business.id, Transaction.SALES_MONEY_TYPES, today, today)
+            total_sales = sales_money(business.id, today, today).money
             return Response({
                 "total_daily_sales": total_sales
             }, status=status.HTTP_200_OK)
@@ -1252,9 +1267,7 @@ class SalesKPIViewSet(GenericViewSet):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             month_start, month_end = month_bounds()
-            total_sales = Transaction.objects.money_for_types(
-                business.id, Transaction.SALES_MONEY_TYPES,
-                month_start, month_end)
+            total_sales = sales_money(business.id, month_start, month_end).money
             return Response({
                 "total_monthly_sales": total_sales
             }, status=status.HTTP_200_OK)
@@ -1274,8 +1287,20 @@ class SalesKPIViewSet(GenericViewSet):
                     'detail': 'No active business exists. Please contact admin.'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            total_sales = Transaction.objects.monthly_type_trend(
-                business.id, Transaction.SALES_MONEY_TYPES)
+            # Day by day over this month: sales money only (accounts.money).
+            month_start, today = month_bounds()
+            month_end = month_start.replace(
+                day=monthrange(month_start.year, month_start.month)[1])
+            by_day = defaultdict(float)
+            for day, amount in money_trend_rows(
+                    business.id, RECEIVABLE, month_start, month_end):
+                by_day[day] += float(amount or 0)
+            total_sales = [
+                {'day': day.isoformat(),
+                 'value': 0.0 if day > today else round(by_day.get(day, 0.0), 2)}
+                for day in (month_start + timedelta(days=n)
+                            for n in range((month_end - month_start).days + 1))
+            ]
             return Response({
                 "monthly_sales_trend": total_sales
             }, status=status.HTTP_200_OK)
@@ -1301,17 +1326,14 @@ class SalesKPIViewSet(GenericViewSet):
 
         period, start, end = period_from_params(
             request.query_params, default='month', allowed=TREND_PERIODS)
-        money = in_period(
-            Transaction.objects.filter(
-                business_id=business.id,
-                type__in=Transaction.SALES_MONEY_TYPES,
-            ).cleared(),
-            'date', start, end)
-
+        # Sales money only: an advance is not a sale until it settles one, and
+        # a loan recovered never is (accounts.money).
         if period == 'today':
-            trend = hourly_trend(money.values_list('created_at', 'amount'))
+            trend = hourly_trend(money_trend_rows(
+                business.id, RECEIVABLE, start, end, moment=True))
         else:
-            trend = daily_trend(money.values_list('date', 'amount'), period, start, end)
+            trend = daily_trend(money_trend_rows(
+                business.id, RECEIVABLE, start, end), period, start, end)
         return Response({
             'trend': trend,
             'period': period_payload(period, start, end),

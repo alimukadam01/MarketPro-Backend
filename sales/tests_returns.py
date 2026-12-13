@@ -15,7 +15,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import MoneyAccount, PartyPayment, Transaction
-from accounts.settlement import attach_settlement, settle_party
+from accounts.settlement import attach_settlement, settle_person
 from accounts.utils import customer_balance, party_ledger, profit_estimate
 from inventory.models import InventoryItem
 from root.models import (
@@ -120,7 +120,7 @@ class ReturnsFixture(TestCase):
         """What the customer owes, read both ways: they must agree."""
         customer = customer or self.ali
         listed = customer_balance(customer, self.business.id)
-        engine = round(settle_party(self.business.id, "customer", customer.id).balance)
+        engine = round(settle_person(self.business.id, "receivable", customer.person_id).balance)
         self.assertEqual(listed, engine)
         return listed
 
@@ -198,6 +198,18 @@ class InvoiceReturnTests(ReturnsFixture):
     def test_a_return_cannot_be_dated_before_its_invoice(self):
         invoice = self.sell("2026-03-18", 5, 500)
         self.return_line(invoice, 1, "2026-03-17", expect=400)
+
+    def test_an_invoice_cannot_move_past_its_first_return(self):
+        # K10 (owner, 13 Dec 2026): the other half of the rule above.
+        invoice = self.sell("2026-03-18", 5, 500)
+        self.return_line(invoice, 1, "2026-03-20")
+        response = self.client.patch(f"/sales-invoices/{invoice.id}/",
+                                     {"date_issued": "2026-03-21T12:00:00+05:00"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("20 Mar 2026", response.json()["date_issued"][0])
+        response = self.client.patch(f"/sales-invoices/{invoice.id}/",
+                                     {"date_issued": "2026-03-20T12:00:00+05:00"}, format="json")
+        self.assertEqual(response.status_code, 200, response.content)
 
     def test_a_draft_invoice_has_no_sale_to_return(self):
         invoice = self.sell("2026-03-18", 5, 500)

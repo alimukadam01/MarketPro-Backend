@@ -595,7 +595,7 @@ def payment_date_error(invoice, day):
 
     A payment on an invoice can't come before the invoice (owner's rule,
     27 Nov 2026). Money paid ahead is an advance: it goes on the khaata as a
-    Customer or Supplier Payment, which the next invoice uses. `day` None
+    Payment Received or Payment Made, which the next invoice uses. `day` None
     means today: an invoice dated in the future can't be paid yet either.
     """
     if invoice is None or not invoice.date_issued:
@@ -604,11 +604,46 @@ def payment_date_error(invoice, day):
     day = day or timezone.localdate()
     if day >= issued:
         return None
-    on_account = ('Customer Payment' if isinstance(invoice, SalesInvoice)
-                  else 'Supplier Payment')
+    on_account = ('Payment Received' if isinstance(invoice, SalesInvoice)
+                  else 'Payment Made')
     return (f"A payment on an invoice can't be dated before the invoice "
             f"({issued:%d %b %Y}). Record money paid in advance as a "
             f"{on_account}.")
+
+
+
+def invoice_date_error(invoice, issued):
+    """
+    Why a saved invoice can't be re-dated to `issued`, or None.
+
+    The other half of payment_date_error and of the rule that a return can't
+    be dated before its invoice (K10, owner 13 Dec 2026): an invoice can't be
+    moved later than any of its payments or returns, or one of them would end
+    up dated before it. A bounced cheque paid nothing, so it is left out.
+    Returns come from sales invoice lines only.
+    """
+    if invoice is None or invoice.pk is None or not issued:
+        return None
+    day = local_date(issued)
+    first = (invoice.payment_receipts
+             .filter(transaction_record__status__in=['C', 'PEN'])
+             .order_by('transaction_record__date')
+             .values_list('transaction_record__date', flat=True)
+             .first())
+    if first is not None and first < day:
+        return (f"An invoice can't be dated after its payments. Its first "
+                f"payment is dated {first:%d %b %Y}.")
+    if isinstance(invoice, SalesInvoice):
+        from .models import ReturnedItem
+        first = (ReturnedItem.objects
+                 .filter(invoice_item__sales_invoice=invoice)
+                 .order_by('return_date')
+                 .values_list('return_date', flat=True)
+                 .first())
+        if first is not None and first < day:
+            return (f"An invoice can't be dated after its returns. Its first "
+                    f"return is dated {first:%d %b %Y}.")
+    return None
 
 
 def invoice_room(invoice):

@@ -20,7 +20,7 @@ from django.db.models.deletion import Collector
 from rest_framework.permissions import BasePermission
 
 from accounts.models import MoneyAccount, PartyPayment, Transaction
-from accounts.settlement import settle_party, settle_person_sides
+from accounts.settlement import settle_person, settle_sides
 from audit.helpers import audited_update
 from sales.models import PurchaseInvoice, SalesInvoice
 
@@ -92,8 +92,9 @@ class PeopleError(Exception):
     """A rule refused the request; the message is for the user."""
 
 
-def role_balance(business_id, kind, role_id):
-    return round(settle_party(business_id, kind, role_id).balance)
+def role_balance(business_id, role):
+    """The balance on the role's side of its person's khaata (plan R4)."""
+    return round(settle_person(business_id, role.SIDE, role.person_id).balance)
 
 
 def change_role(person, kind, action):
@@ -112,16 +113,16 @@ def change_role(person, kind, action):
     elif action == 'deactivate':
         if is_walk_in(person) and kind == 'customer':
             raise PeopleError('The walk-in customer is needed for counter sales and stays active.')
-        balance = role_balance(person.business_id, kind, role.id)
+        balance = role_balance(person.business_id, role)
         if balance:
-            side = 'Receivable' if (balance > 0) == (kind == 'customer') else 'Payable'
+            side = 'Receivable' if (balance > 0) == (role.SIDE == 'receivable') else 'Payable'
             raise PeopleError(
                 f'{person.name} has a {side} balance of PKR {abs(balance):,} as a {kind}. '
                 f'Settle it before deactivating the {kind} role.')
         role.is_active = False
     else:
         raise PeopleError('Action must be add, activate or deactivate.')
-    role.save(update_fields=['is_active', 'updated_at'] if kind == 'customer' else ['is_active'])
+    role.save(update_fields=['is_active', 'updated_at'])
     return role
 
 
@@ -129,18 +130,18 @@ def change_role(person, kind, action):
 
 def side_balances(business_id, person_ids=None):
     """
-    {person_id: {'receivable': x, 'payable': y}}: each person's two sides,
-    from their roles and from loans and set-offs, which need no role.
+    {person_id: {'receivable': x, 'payable': y}}: each person's two sides.
+    A side past zero is an advance, so it shows on the other side.
     """
     result = defaultdict(lambda: {'receivable': 0, 'payable': 0})
-    for person_id, sides in settle_person_sides(business_id, person_ids).items():
-        for kind, khaata in sides.items():
+    for person_id, sides in settle_sides(business_id, person_ids).items():
+        for side, khaata in sides.items():
             if khaata is None:
                 continue
             balance = round(khaata.balance)
             if not balance:
                 continue
-            owes_business = balance > 0 if kind == 'customer' else balance < 0
+            owes_business = balance > 0 if side == 'receivable' else balance < 0
             result[person_id]['receivable' if owes_business else 'payable'] += abs(balance)
     return result
 

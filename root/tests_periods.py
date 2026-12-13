@@ -9,7 +9,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from accounts.models import MoneyAccount, Transaction
+from accounts.models import MoneyAccount, PartyPayment, Transaction
 from root.models import (
     WALK_IN_CUSTOMER_NAME, Business, BusinessConfig, City, Customer, Expense,
     Supplier,
@@ -92,6 +92,12 @@ class PeriodSwitchTests(TestCase):
             business=self.business, account=self.cash, type=kind,
             amount=amount, date=day, status='C')
 
+    def person_money(self, kind, amount, day, role):
+        txn = self.money(kind, amount, day)
+        PartyPayment.objects.create(
+            business=self.business, transaction=txn, person=role.person)
+        return txn
+
     def get(self, url, **params):
         response = self.client.get(url, params)
         self.assertEqual(response.status_code, 200, response.content)
@@ -123,22 +129,26 @@ class PeriodSwitchTests(TestCase):
         self.assertEqual([row['invoice_number'] for row in rows], ['S-1'])
         self.assertEqual(len(self.get('/sales-invoices/')), 2)
 
-    def test_payments_received_counts_khaata_receipts_only_when_unfiltered(self):
+    def test_payments_received_counts_person_payments_only_when_unfiltered(self):
         mine = self.sale('S-ALI', 2000, self.today, customer=self.ali)
         self.sale('S-WALK', 1000, self.today)
         receipt = SalesReceipt.objects.create(sales_invoice=mine, amount=700)
         Transaction.objects.filter(sales_receipt=receipt).update(
             date=self.today, status='C', account=self.cash)
-        self.money('customer_receipt', 300, self.today)
+        self.person_money('payment_received', 300, self.today, self.ali)
 
         unfiltered = self.get('/sales-invoices/summary/', period='today')
         self.assertEqual(unfiltered['payments_received'], 1000)
+        self.assertEqual(unfiltered['advances_received'], 0)
+        self.assertEqual(unfiltered['loans_recovered'], 0)
         self.assertFalse(unfiltered['filtered'])
 
         searched = self.get('/sales-invoices/summary/', period='today', search='Ali')
         self.assertTrue(searched['filtered'])
         self.assertEqual(searched['sales_invoiced'], 2000)
         self.assertEqual(searched['payments_received'], 700)
+        self.assertIsNone(searched['advances_received'])
+        self.assertIsNone(searched['loans_recovered'])
 
     def test_a_custom_range_and_a_bad_period(self):
         self.sale('S-1', 1000, self.today)
@@ -163,12 +173,14 @@ class PeriodSwitchTests(TestCase):
                 business=self.business, supplier=self.supplier, invoice_number=number,
                 created_by=self.user,
                 total=total, sub_total=total, status=status, date_issued=self.at(day))
-        self.money('supplier_payment', 2500, self.today)
+        self.person_money('payment_made', 2500, self.today, self.supplier)
 
         month = self.get('/purchase-invoices/summary/', period='month')
         self.assertEqual(month['purchases_invoiced'], 4000)
         self.assertEqual(month['invoices_raised'], 1)
         self.assertEqual(month['payments_made'], 2500)
+        self.assertEqual(month['advances_paid'], 0)
+        self.assertEqual(month['loans_repaid'], 0)
 
     def test_expense_summary_goes_by_when_it_was_paid(self):
         Expense.objects.create(business=self.business, name="Rent", category="kiraya", amount=50000)
@@ -182,16 +194,16 @@ class PeriodSwitchTests(TestCase):
         self.assertEqual(everything['expense_count'], 2)
 
     def test_transaction_summary_separates_in_and_out_and_skips_pending(self):
-        self.money('customer_receipt', 1200, self.today)
+        self.money('payment_received', 1200, self.today)
         self.money('expense', 400, self.today)
         Transaction.objects.create(
-            business=self.business, account=self.cash, type='customer_receipt',
+            business=self.business, account=self.cash, type='payment_received',
             amount=5000, date=self.today, status='P')
-        self.money('customer_receipt', 8000, self.last_year)
+        self.money('payment_received', 8000, self.last_year)
 
         today = self.get('/transactions/summary/', period='today')
         self.assertEqual((today['money_in'], today['money_out']), (1200, 400))
-        receipts = self.get('/transactions/summary/', period='today', type='customer_receipt')
+        receipts = self.get('/transactions/summary/', period='today', type='payment_received')
         self.assertEqual((receipts['money_in'], receipts['money_out']), (1200, 0))
 
     # -- dashboard charts, party card, book of business ------------------
@@ -219,8 +231,8 @@ class PeriodSwitchTests(TestCase):
 
     def test_book_of_business_covers_a_range(self):
         yesterday = self.today - timedelta(days=1)
-        self.money('customer_receipt', 1000, yesterday)
-        self.money('customer_receipt', 2000, self.today)
+        self.money('payment_received', 1000, yesterday)
+        self.money('payment_received', 2000, self.today)
 
         one_day = self.get('/accounting-kpis/day-book/', date=self.today.isoformat())['day_book']
         self.assertEqual(one_day['total_money_in'], 2000)
@@ -312,9 +324,9 @@ class CashTrendTests(TestCase):
         return response.json()
 
     def test_in_less_out_cleared_only(self):
-        self.money('customer_receipt', 1200, self.today)
+        self.money('payment_received', 1200, self.today)
         self.money('expense', 400, self.today)
-        self.money('customer_receipt', 5000, self.today, status='P')   # an uncleared cheque
+        self.money('payment_received', 5000, self.today, status='P')   # an uncleared cheque
         self.money('cash_adjustment', -100, self.today)
         body = self.trend(period='month')
         self.assertEqual(body['period']['key'], 'month')
@@ -339,7 +351,7 @@ class CashTrendTests(TestCase):
 
     def test_all_time_runs_from_the_first_transaction_by_month(self):
         first = (self.today.replace(day=1) - timedelta(days=40)).replace(day=5)
-        self.money('customer_receipt', 300, first)
+        self.money('payment_received', 300, first)
         self.money('expense', 50, self.today)
         body = self.trend(period='all')
         self.assertEqual(body['period']['date_from'], first.isoformat())

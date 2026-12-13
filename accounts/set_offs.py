@@ -15,7 +15,7 @@ import uuid
 from django.db import transaction as db_transaction
 
 from .models import PartyPayment, Transaction
-from .settlement import settle_person_sides
+from .settlement import settle_sides
 
 
 class SetOffError(Exception):
@@ -30,9 +30,9 @@ def set_off_room(business_id, person, excluding_group=None):
     business on Receivable and the business owes them on Payable. Editing a
     set-off first adds its own amount back, so it can be changed in place.
     """
-    sides = settle_person_sides(business_id, [person.id]).get(person.id) or {}
-    receivable = round(sides['customer'].balance) if sides.get('customer') else 0
-    payable = round(sides['supplier'].balance) if sides.get('supplier') else 0
+    sides = settle_sides(business_id, [person.id]).get(person.id) or {}
+    receivable = round(sides['receivable'].balance) if sides.get('receivable') else 0
+    payable = round(sides['payable'].balance) if sides.get('payable') else 0
     if excluding_group is not None:
         current = (Transaction.objects
                    .filter(payment_group=excluding_group, type='set_off_receivable')

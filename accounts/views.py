@@ -18,6 +18,8 @@ from root.utils import get_active_business, whatsapp_number
 from sales.models import PurchaseReceipt, SalesInvoice, SalesReceipt
 from sales.utils import stop_charge_expenses, sync_charge_expenses
 from .filters import TransactionFilter
+from .khaata.sources import role_side
+from .loans import with_repayments
 from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, Transaction
 from .payments import (
     ADVANCE_REFUND, other_side_advance, record_party_payment, resolve_party,
@@ -510,6 +512,8 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
             instance = self.get_object()
             members = self._with_payment_group(
                 [instance], instance.business_id)
+            # K6: a loan takes its recoveries / repayments with it.
+            members = with_repayments(members, instance.business_id)
 
             with db_transaction.atomic():
                 self._delete_with_sources(members)
@@ -649,6 +653,8 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
 
             # Selecting one leg of an allocated payment removes all of it.
             transactions = self._with_payment_group(selected, business.id)
+            # K6: a loan takes its recoveries / repayments with it.
+            transactions = with_repayments(transactions, business.id)
 
             charges = self._charge_expenses(transactions)
             charge_ids = {expense.id for expense in charges}
@@ -784,8 +790,9 @@ class AccountingKPIViewSet(GenericViewSet):
             url_name='opening-balances')
     def opening_balances(self, request):
         """
-        Parties still carrying an unsettled opening balance, with what is left
-        on it. ?party=supplier (default) or ?party=customer.
+        People still carrying an unsettled opening balance, with what is left
+        on it. ?side=payable (default) or ?side=receivable; the older
+        ?party=supplier or ?party=customer still names the role's side.
 
         Separate from payables/receivables on purpose: those are the whole
         relationship including invoices, while an on-account payment settles
@@ -795,15 +802,17 @@ class AccountingKPIViewSet(GenericViewSet):
         if guard_error:
             return guard_error
 
-        party = request.query_params.get('party', 'supplier')
-        if party not in ('customer', 'supplier'):
+        params = request.query_params
+        side = params.get('side') or {
+            'customer': 'receivable', 'supplier': 'payable'}.get(params.get('party', 'supplier'))
+        if side not in ('receivable', 'payable'):
             return Response({'detail': 'Bad Request.'},
                             status=status.HTTP_400_BAD_REQUEST)
 
         try:
             return Response(
                 {'opening_balances': uncleared_opening_balances(
-                    business.id, party)},
+                    business.id, side)},
                 status=status.HTTP_200_OK
             )
         except Exception as error:
@@ -836,7 +845,8 @@ class AccountingKPIViewSet(GenericViewSet):
             return guard_error
 
         # ?person_id=&direction=in|out also works for someone without the
-        # role on that side: only the other side's advance is then on offer.
+        # role on that side: nothing to tick, but the money still goes on
+        # account as a person payment.
         params = request.query_params
         person = None
         if params.get('person_id') and params.get('direction') in ('in', 'out'):
@@ -865,19 +875,13 @@ class AccountingKPIViewSet(GenericViewSet):
             advance_role, advance_room = other_side_advance(business.id, party, person)
             advance = {'kind': ADVANCE_REFUND[party][0], 'role_id': advance_role,
                        'room': advance_room}
-            if party_id is None:
-                return Response({
-                    'items': [],
-                    'opening_balance': {'amount': 0, 'settled': 0, 'remaining': 0,
-                                        'room': 0, 'as_of_date': None},
-                    'advance': advance,
-                    'has_role': False,
-                }, status=status.HTTP_200_OK)
-
+            # The opening balance is the person's, on the payment's side,
+            # whatever roles they hold.
+            side = role_side(party)
             opening, settled, remaining = opening_balance_remaining(
-                business.id, party, party_id)
+                business.id, side, person.id)
             _, _, room = opening_balance_remaining(
-                business.id, party, party_id, include_pending=True)
+                business.id, side, person.id, include_pending=True)
 
             # as_of_date rides along: the party page needs the STORED date, not
             # today. Without it the form fell back to today's date, so the card
@@ -885,10 +889,11 @@ class AccountingKPIViewSet(GenericViewSet):
             # moved it forward.
             row = OpeningNet.of(
                 PartyOpeningBalance.objects
-                .filter(business_id=business.id).of_role(party, party_id))
+                .filter(business_id=business.id, person_id=person.id).on_side(side))
 
             return Response({
-                'items': party_settleable_items(business.id, party, party_id),
+                'items': (party_settleable_items(business.id, party, party_id)
+                          if party_id is not None else []),
                 'opening_balance': {
                     'amount': opening,
                     'settled': settled,
@@ -897,7 +902,7 @@ class AccountingKPIViewSet(GenericViewSet):
                     'as_of_date': row.as_of_date.isoformat() if row else None,
                 },
                 'advance': advance,
-                'has_role': True,
+                'has_role': party_id is not None,
             }, status=status.HTTP_200_OK)
         except Exception as error:
             print(error)

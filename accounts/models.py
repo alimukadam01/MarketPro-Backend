@@ -9,6 +9,8 @@ from django.utils import timezone
 
 from root.models import Business, Customer, Expense, Supplier
 
+from .khaata.types import OTHER_SIDE, PERSON, SIDES, TYPES, types_where
+
 
 class MoneyAccountQuerySet(models.QuerySet):
 
@@ -365,7 +367,7 @@ class TransactionManager(models.Manager):
         party_filter = None
         if customer_id is not None:
             # A sale_payment reaches the customer through the receipt and its
-            # invoice; a customer_receipt or a refund reaches it through
+            # invoice; a payment_received or a refund reaches it through
             # PartyPayment. Both paths have to be searched.
             party_filter = (
                 Q(sales_receipt__sales_invoice__customer_id=customer_id)
@@ -561,7 +563,7 @@ class Transaction(models.Model):
 
     IN_TYPES = [
         'sale_payment',
-        'customer_receipt',
+        'payment_received',
         'purchase_return_refund',
         'owner_capital',
         'loan_received',
@@ -571,7 +573,7 @@ class Transaction(models.Model):
 
     OUT_TYPES = [
         'purchase_payment',
-        'supplier_payment',
+        'payment_made',
         'sales_return_refund',
         'expense',
         'salary_payment',
@@ -586,46 +588,20 @@ class Transaction(models.Model):
         'cash_adjustment',
     ]
 
-    # The khaata rules, in one place. Every type that sits on a party's khaata
-    # without naming an invoice: which party it names, which way it moves
-    # their balance, and what kind of entry it is. Every other list of party
-    # types (here, in settlement, utils and serializers) is read from this.
-    #
-    #   settles  takes debt off (jama): on-account payments, credit notes
-    #   adds     puts debt back on (naam): refunds paid out, debit notes
-    #
-    # The kind names the entry on the khaata (settlement.LABELS). Notes move
-    # no money; everything else here does.
-    PARTY_EFFECTS = {
-        'customer_receipt':       ('customer', 'settles', 'payment'),
-        'customer_credit_note':   ('customer', 'settles', 'credit_note'),
-        'sales_return_refund':    ('customer', 'adds',    'refund'),
-        'customer_debit_note':    ('customer', 'adds',    'debit_note'),
-        'supplier_payment':       ('supplier', 'settles', 'payment'),
-        'supplier_credit_note':   ('supplier', 'settles', 'credit_note'),
-        'purchase_return_refund': ('supplier', 'adds',    'refund'),
-        'supplier_debit_note':    ('supplier', 'adds',    'debit_note'),
-        # Loans and set-offs name the person, not a role: anyone can lend or
-        # borrow (register #28). 'customer' is the Receivable side, 'supplier'
-        # the Payable side.
-        'loan_given':             ('customer', 'adds',    'loan_given'),
-        'loan_recovered':         ('customer', 'settles', 'loan_recovered'),
-        'set_off_receivable':     ('customer', 'settles', 'set_off'),
-        'loan_received':          ('supplier', 'adds',    'loan_received'),
-        'loan_repayment':         ('supplier', 'settles', 'loan_repayment'),
-        'set_off_payable':        ('supplier', 'settles', 'set_off'),
-    }
+    # The khaata rules live in accounts.khaata.types.TYPES: every type that
+    # sits on a person's khaata without naming a document, with its side,
+    # effect, kind and owner. Every list of khaata types below, and in
+    # settlement, utils and serializers, is read from it.
+    KHAATA_TYPES = list(TYPES)
 
-    # Notes move no money. A credit note lowers what the party owes (or what
-    # the business owes them); a debit note raises it. One type per party kind
+    # Notes move no money. A credit note lowers what the role owes (or what
+    # the business owes them); a debit note raises it. One type per role
     # keeps the one-type-one-reference rule the type picker relies on.
-    CREDIT_NOTE_TYPES = [t for t, (_, _, kind) in PARTY_EFFECTS.items()
-                         if kind == 'credit_note']
-    DEBIT_NOTE_TYPES = [t for t, (_, _, kind) in PARTY_EFFECTS.items()
-                        if kind == 'debit_note']
+    CREDIT_NOTE_TYPES = types_where(kind='credit_note')
+    DEBIT_NOTE_TYPES = types_where(kind='debit_note')
     NOTE_TYPES = CREDIT_NOTE_TYPES + DEBIT_NOTE_TYPES
-    NOTE_PARTY = {t: party for t, (party, _, kind) in PARTY_EFFECTS.items()
-                  if kind in ('credit_note', 'debit_note')}
+    # The role each note is written for.
+    NOTE_PARTY = {t: TYPES[t].owner for t in NOTE_TYPES}
 
     # A loan names the person, whatever roles they have. A repayment may
     # also name the loan it repays (PartyPayment.loan).
@@ -635,47 +611,45 @@ class Transaction(models.Model):
     # A set-off settles both sides of one person by the same amount and moves
     # no money (register #20): two of these share a payment_group.
     SET_OFF_TYPES = ['set_off_receivable', 'set_off_payable']
+    # The two person payments: on-account money in or out, which settles the
+    # person's oldest open debts on its side, from any role (plan R3).
+    PERSON_PAYMENT_TYPES = types_where(kind='payment')
     # Named by the person, not by a customer or supplier record.
-    PERSON_TYPES = LOAN_TYPES + SET_OFF_TYPES
+    PERSON_TYPES = types_where(owner=PERSON)
+    # Named by one role: notes and refunds.
+    ROLE_TYPES = [t for t in TYPES if TYPES[t].owner != PERSON]
     # No account, no payment method: never in a cash figure.
     NO_MONEY_TYPES = NOTE_TYPES + SET_OFF_TYPES
 
-    # Money that counts toward sales / purchase KPIs (every rupee actually
-    # received from customers, and every rupee actually paid to suppliers).
-    SALES_MONEY_TYPES = ['sale_payment', 'customer_receipt']
-    PURCHASE_MONEY_TYPES = ['purchase_payment', 'supplier_payment']
-
-    # Types that name a customer or supplier when recorded on account. Notes
-    # always name one: a note never names an invoice, so the party is the
-    # only thing it settles against.
-    PARTY_TYPES = list(PARTY_EFFECTS)
+    # Money that counts toward the sales / purchase cash figures: every rupee
+    # actually received on the Receivable side's documents and on account,
+    # and every rupee paid on the Payable side's.
+    SALES_MONEY_TYPES = ['sale_payment', 'payment_received']
+    PURCHASE_MONEY_TYPES = ['purchase_payment', 'payment_made']
 
     @classmethod
-    def party_types(cls, party=None, effect=None, money_only=False):
+    def khaata_types(cls, side=None, effect=None, money_only=False):
         """
-        The PARTY_EFFECTS types for one party kind and/or one effect
-        ('settles' or 'adds'). money_only leaves out the notes and set-offs,
-        which move no money and so are never pending.
+        The khaata types on one side and/or with one effect ('settles' or
+        'adds'). money_only leaves out the notes and set-offs, which move no
+        money and so are never pending.
         """
         return [
-            t for t, (p, e, _) in cls.PARTY_EFFECTS.items()
-            if (party is None or p == party)
-            and (effect is None or e == effect)
-            and not (money_only and t in cls.NO_MONEY_TYPES)
+            t for t in types_where(side=side, effect=effect)
+            if not (money_only and t in cls.NO_MONEY_TYPES)
         ]
 
     TYPE_CHOICES = [
         ('sale_payment', 'Sale Payment'),
-        # Label only. The code stays customer_receipt so existing rows,
-        # filters and PARTY_EFFECTS keep working; renaming it would
-        # need a data migration for no user-visible gain.
-        ('customer_receipt', 'Customer Payment'),
+        # Person payments (khaata engine plan, R3). They replaced
+        # customer_receipt and supplier_payment, renamed in migration 0013.
+        ('payment_received', 'Payment Received'),
         ('purchase_return_refund', 'Purchase Return Refund'),
         ('owner_capital', 'Owner Capital'),
         ('loan_received', 'Loan Received'),
         ('other_income', 'Other Income'),
         ('purchase_payment', 'Purchase Payment'),
-        ('supplier_payment', 'Supplier Payment'),
+        ('payment_made', 'Payment Made'),
         ('sales_return_refund', 'Sales Return Refund'),
         ('expense', 'Expense'),
         ('salary_payment', 'Salary Payment'),
@@ -870,10 +844,10 @@ class PartyPayment(models.Model):
 
 class OpeningNet:
     """
-    A person's opening balance on one khaata kind, netted: what the engine
-    and the list balances count. `amount` is signed the kind's way (positive:
-    the customer owes us, or we owe the supplier); `as_of_date` is the
-    earliest of the rows it nets.
+    A person's opening balances on one pool side, netted: what the engine
+    and the list balances count. `amount` is signed the side's way (positive:
+    a debt on that side - they owe us on Receivable, we owe them on Payable);
+    `as_of_date` is the earliest of the rows it nets.
     """
 
     __slots__ = ('amount', 'as_of_date', 'created_at')
@@ -897,9 +871,9 @@ class OpeningNet:
 
 class PartyOpeningBalanceQuerySet(models.QuerySet):
 
-    def of_role(self, kind, role_id):
-        """The rows that count on one role's khaata."""
-        return self.filter(kind=kind, **{f'person__{kind}__id': role_id})
+    def on_side(self, side):
+        """The rows whose amount nets against this side's debts."""
+        return self.filter(pool_side=side)
 
 
 class PartyOpeningBalanceManager(models.Manager.from_queryset(PartyOpeningBalanceQuerySet)):
@@ -907,17 +881,17 @@ class PartyOpeningBalanceManager(models.Manager.from_queryset(PartyOpeningBalanc
     def create(self, customer=None, supplier=None, **kwargs):
         """
         Also takes the old role form, customer= or supplier= with a signed
-        amount, and stores it on the role's person, on the role's khaata:
-        exactly how such a row counted before openings moved to the person.
+        amount, and stores it on the role's person, netting on the role's
+        side: exactly how such a row counted before openings moved to the
+        person.
         """
         role = customer or supplier
         if role is not None:
-            kind = 'customer' if customer is not None else 'supplier'
+            natural = role.SIDE
             amount = kwargs.pop('amount', 0) or 0
-            natural = PartyOpeningBalance.NATURAL_SIDE[kind]
             kwargs.update(
-                person_id=role.person_id, kind=kind, amount=abs(amount),
-                side=natural if amount >= 0 else PartyOpeningBalance.OTHER_SIDE[natural])
+                person_id=role.person_id, pool_side=natural, amount=abs(amount),
+                side=natural if amount >= 0 else OTHER_SIDE[natural])
         return super().create(**kwargs)
 
 
@@ -928,17 +902,15 @@ class PartyOpeningBalance(models.Model):
 
     It belongs to the person: one per side (Receivable, Payable), whatever
     roles they hold. `amount` is never negative; `side` says which way it
-    goes. `kind` is the khaata it counts on, fixed when it is first saved
-    (opening_kind): a Payable opening for someone who is only a customer is an
-    advance on the customer khaata, which their next sale uses up, and a
-    Receivable opening for someone who is only a supplier is used by the next
-    purchase. Otherwise each side counts on its own khaata.
+    goes. `pool_side` is the side whose debts it nets against, as on a paper
+    khaata (plan R2), fixed when it is first saved (opening_pool_side): a
+    Payable opening for someone who trades only on the Receivable side is an
+    advance there, which their next sale uses up, and the mirror for someone
+    who trades only on the Payable side. Otherwise it nets on its own side.
     """
 
     SIDES = [('receivable', 'Receivable'), ('payable', 'Payable')]
-    KINDS = [('customer', 'Customer'), ('supplier', 'Supplier')]
-    NATURAL_SIDE = {'customer': 'receivable', 'supplier': 'payable'}
-    OTHER_SIDE = {'receivable': 'payable', 'payable': 'receivable'}
+    OTHER_SIDE = OTHER_SIDE
 
     business = models.ForeignKey(
         Business, on_delete=models.CASCADE,
@@ -949,7 +921,7 @@ class PartyOpeningBalance(models.Model):
         related_name='opening_balances'
     )
     side = models.CharField(max_length=16, choices=SIDES)
-    kind = models.CharField(max_length=16, choices=KINDS)
+    pool_side = models.CharField(max_length=16, choices=SIDES)
     amount = models.IntegerField(default=0)
     as_of_date = models.DateField()
     created_at = models.DateTimeField(auto_now_add=True)
@@ -965,20 +937,24 @@ class PartyOpeningBalance(models.Model):
 
     @property
     def signed_amount(self):
-        """The amount as its khaata counts it (positive: on the kind's own side)."""
+        """The amount as its pool side counts it (positive: a debt there)."""
         amount = self.amount or 0
-        return amount if self.side == self.NATURAL_SIDE[self.kind] else -amount
+        return amount if self.side == self.pool_side else -amount
 
     @staticmethod
-    def opening_kind(person, side):
+    def opening_pool_side(person, side):
         """
-        The khaata a new opening on `side` counts on. Only when the person
-        holds the other side's role alone is it that role's advance.
+        The side a new opening on `side` nets against (plan R2). Someone
+        whose roles all sit on one side trades only there, so the opening is
+        used there; anyone else, with roles on both sides or none, nets it on
+        its own side.
         """
-        has = {kind: hasattr(person, kind) for kind in ('customer', 'supplier')}
-        if side == 'receivable':
-            return 'supplier' if has['supplier'] and not has['customer'] else 'customer'
-        return 'customer' if has['customer'] and not has['supplier'] else 'supplier'
+        from .khaata.sources import ROLES, role_side
+        from root.people import role_of
+
+        trades_on = {role_side(kind) for kind in ROLES
+                     if role_of(person, kind) is not None}
+        return trades_on.pop() if len(trades_on) == 1 else side
 
     def __str__(self):
         return f"{self.id}-{self.person_id}-{self.side}-{self.amount}"

@@ -18,7 +18,7 @@ from root.people import side_balances
 from sales.models import PurchaseInvoice
 
 from .models import MoneyAccount, PartyPayment, Transaction
-from .settlement import settle_party, settle_people
+from .settlement import settle, settle_person
 from .tests_settlement import KhaataFixtures, noon
 from .utils import (
     customer_balance, daily_summary, payables, person_ledger, receivables,
@@ -65,7 +65,7 @@ class LoanKhaataTests(LoanFixture):
         rows = [row for row in payables(self.business.id)['parties'] if row['person_id'] == self.rafiq.id]
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]['id'], rows[0]['balance']), (None, 500000))
-        khaata = settle_people(self.business.id, 'supplier', [self.rafiq.id])[self.rafiq.id]
+        khaata = settle(self.business.id, 'payable', [self.rafiq.id])[self.rafiq.id]
         self.assertEqual(khaata.balance, 500000)
 
     def test_a_supplier_who_lends_has_one_payable_side(self):
@@ -74,7 +74,7 @@ class LoanKhaataTests(LoanFixture):
         self.assertEqual(self.khaata().balance, 150000)
         self.assertEqual(supplier_balance(self.jotun, self.business.id), 150000)
         # An unnamed payment settles the oldest first: the loan, then the invoice.
-        self.party_txn('supplier_payment', 120000, (2026, 3, 1))
+        self.party_txn('payment_made', 120000, (2026, 3, 1))
         khaata = self.khaata()
         self.assertEqual(khaata.balance, 30000)
         loan = Transaction.objects.get(type='loan_received')
@@ -82,11 +82,11 @@ class LoanKhaataTests(LoanFixture):
         self.assertEqual(self.status_of(PurchaseInvoice.objects.get(invoice_number='INV-1')), 'PP')
 
     def test_a_loan_given_sits_on_receivable_and_ages(self):
-        self.loan('loan_given', 40000, self.ali.person, day=(2026, 1, 5))
-        self.loan('loan_recovered', 15000, self.ali.person, day=(2026, 2, 5))
+        given = self.loan('loan_given', 40000, self.ali.person, day=(2026, 1, 5))
+        self.loan('loan_recovered', 15000, self.ali.person, day=(2026, 2, 5), loan=given)
         self.assertEqual(customer_balance(self.ali, self.business.id), 25000)
         self.assertEqual(self.sides(self.ali.person), {'receivable': 25000, 'payable': 0})
-        aging = settle_party(self.business.id, 'customer', self.ali.id).aging(today=datetime.date(2026, 6, 1))
+        aging = settle_person(self.business.id, 'receivable', self.ali.person_id).aging(today=datetime.date(2026, 6, 1))
         self.assertEqual(aging['days_over_60'], 25000)
 
     def test_a_named_repayment_goes_to_its_loan_first(self):
@@ -101,10 +101,13 @@ class LoanKhaataTests(LoanFixture):
         self.assertEqual(self.status_of(PurchaseInvoice.objects.get(invoice_number='INV-OLD')), 'PEN')
         self.assertEqual(supplier_balance(self.jotun, self.business.id), 120000)
 
-    def test_repaying_more_than_the_loan_leaves_the_rest_on_the_khaata(self):
+    def test_money_beyond_the_loan_goes_on_the_khaata_as_a_payment_made(self):
+        # K3: a repayment naming the loan takes at most the loan; the rest is
+        # a Payment Made, which the khaata settles onto the next debt.
         self.purchase('INV-2', 30000, (2026, 4, 1))
         loan = self.loan('loan_received', 50000, self.jotun.person, day=(2026, 1, 1))
-        self.loan('loan_repayment', 70000, self.jotun.person, day=(2026, 3, 1), loan=loan)
+        self.loan('loan_repayment', 50000, self.jotun.person, day=(2026, 3, 1), loan=loan)
+        self.party_txn('payment_made', 20000, (2026, 3, 1))
         khaata = self.khaata()
         self.assertEqual(khaata.loan_status(loan.id)['status'], 'settled')
         self.assertEqual(khaata.balance, 10000)   # 30,000 owed less the 20,000 extra
@@ -152,7 +155,8 @@ class LoanValidationTests(LoanFixture):
         self.assertEqual(wrong_kind.status_code, 400)
         wrong_person = self.post(type='loan_repayment', person=self.ali.person.id, loan=received.id)
         self.assertEqual(wrong_person.status_code, 400)
-        right = self.post(type='loan_repayment', person=self.rafiq.id, loan=received.id)
+        right = self.post(type='loan_repayment', person=self.rafiq.id, loan=received.id,
+                          date='2026-02-01')
         self.assertEqual(right.status_code, 201, right.content)
 
     def test_a_set_off_cannot_be_entered_as_a_plain_transaction(self):
@@ -175,7 +179,7 @@ class RecordPaymentLoanTests(LoanFixture):
         }, format='json')
         self.assertEqual(response.status_code, 201, response.content)
         types = sorted(row['type'] for row in response.json())
-        self.assertEqual(types, ['loan_repayment', 'supplier_payment'])
+        self.assertEqual(types, ['loan_repayment', 'payment_made'])
         repayment = Transaction.objects.get(type='loan_repayment')
         self.assertEqual((repayment.amount, repayment.party_payment.loan_id), (60000, loan.id))
         khaata = self.khaata()
@@ -279,3 +283,204 @@ class ReceivablesWithLoansTests(LoanFixture):
         owing = {row['person_id']: row['balance'] for row in payables(self.business.id)['parties']}
         self.assertEqual(owed[borrower.id], 20000)
         self.assertEqual(owing[self.rafiq.id], 100000)
+
+
+class LoanRuleTests(LoanFixture):
+    """The owner's loan rules of 13 Dec 2026 (register K2-K8b; accounts/loans.py)."""
+
+    def recover(self, amount, loan=None, day='2026-02-01', person=None, **extra):
+        body = {'type': 'loan_recovered', 'amount': amount, 'date': day,
+                'account': self.account.id, 'payment_method': 'cash',
+                'person': (person or self.ali.person).id, **extra}
+        if loan is not None:
+            body['loan'] = loan.id
+        return self.client.post('/transactions/', body, format='json')
+
+    def edit(self, txn, **changes):
+        return self.client.patch(f'/transactions/{txn.id}/', changes, format='json')
+
+    def given(self, amount=10000, day=(2026, 1, 10)):
+        return self.loan('loan_given', amount, self.ali.person, day=day)
+
+    # K2
+    def test_a_recovery_must_name_its_loan(self):
+        self.given()
+        response = self.recover(1000)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('Payment Received', response.json()['loan'][0])
+
+    def test_editing_a_recovery_without_sending_the_loan_keeps_it(self):
+        loan = self.given()
+        recovery = Transaction.objects.get(pk=self.recover(4000, loan).json()['id'])
+        self.assertEqual(self.edit(recovery, notes='cash at shop').status_code, 200)
+        recovery.refresh_from_db()
+        self.assertEqual(recovery.party_payment.loan_id, loan.id)
+
+    # K3
+    def test_a_recovery_is_capped_at_what_the_loan_has_left(self):
+        loan = self.given(10000)
+        self.assertEqual(self.recover(6000, loan).status_code, 201)
+        response = self.recover(4001, loan)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('4,000', response.json()['amount'][0])
+        self.assertIn('Payment Received', response.json()['amount'][0])
+        self.assertEqual(self.recover(4000, loan).status_code, 201)
+
+    def test_a_pending_recovery_holds_its_share_and_a_bounced_one_frees_it(self):
+        loan = self.given(10000)
+        pending = self.recover(7000, loan, payment_method='cheque', cheque_number='77')
+        self.assertEqual(pending.status_code, 201, pending.content)
+        self.assertEqual(self.recover(3001, loan).status_code, 400)
+        Transaction.objects.filter(pk=pending.json()['id']).update(status='B')
+        self.assertEqual(self.recover(10000, loan).status_code, 201)
+
+    def test_a_recovery_edited_counts_without_its_own_amount(self):
+        loan = self.given(10000)
+        recovery = Transaction.objects.get(pk=self.recover(6000, loan).json()['id'])
+        self.assertEqual(self.edit(recovery, amount=10000).status_code, 200)
+        response = self.edit(recovery, amount=10001)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('amount', response.json())
+
+    def test_a_loan_the_khaata_paid_down_can_still_be_recovered_by_name(self):
+        loan = self.given(10000)
+        self.party_txn('payment_received', 10000, (2026, 1, 20), party=self.ali)
+        self.assertEqual(settle_person(self.business.id, 'receivable', self.ali.person_id)
+                         .loan_status(loan.id)['status'], 'settled')
+        items = self.client.get(
+            f'/accounting-kpis/settleable-items/?customer_id={self.ali.id}').json()['items']
+        row = next(i for i in items if i['kind'] == 'loan')
+        self.assertEqual((row['room'], row['owed'], row['covered']), (10000, 0, 10000))
+        self.assertEqual(self.recover(10000, loan).status_code, 201)
+        # The recovery pays the loan; the Payment Received is an advance again.
+        self.assertEqual(self.sides(self.ali.person), {'receivable': 0, 'payable': 10000})
+
+    # K4
+    def test_a_recovery_cannot_be_dated_before_its_loan(self):
+        loan = self.given(day=(2026, 1, 10))
+        response = self.recover(1000, loan, day='2026-01-09')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('10 Jan 2026', response.json()['date'][0])
+        self.assertEqual(self.recover(1000, loan, day='2026-01-10').status_code, 201)
+
+    def test_a_loan_cannot_be_moved_after_its_first_recovery(self):
+        loan = self.given(day=(2026, 1, 10))
+        self.recover(1000, loan, day='2026-01-15')
+        response = self.edit(loan, date='2026-01-16')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('15 Jan 2026', response.json()['date'][0])
+        self.assertEqual(self.edit(loan, date='2026-01-15').status_code, 200)
+
+    def test_a_recovery_in_record_payment_cannot_come_before_the_loan(self):
+        loan = self.given(day=(2026, 3, 1))
+        response = self.client.post('/transactions/record-payment/', {
+            'customer': self.ali.id, 'amount': 1000,
+            'items': [{'kind': 'loan', 'id': loan.id}],
+            'account': self.account.id, 'date': '2026-02-01', 'payment_method': 'cash',
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Transaction.objects.filter(type='loan_recovered').exists())
+
+    # K5
+    def test_a_loan_cannot_be_edited_below_what_was_recovered(self):
+        loan = self.given(10000)
+        self.recover(6000, loan)
+        response = self.edit(loan, amount=5999)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('6,000', response.json()['amount'][0])
+        self.assertEqual(self.edit(loan, amount=6000).status_code, 200)
+
+    # K6
+    def test_deleting_a_loan_deletes_its_recoveries(self):
+        loan = self.given(10000)
+        keep = self.given(5000)
+        self.recover(3000, loan)
+        self.recover(2000, keep)
+        self.assertEqual(self.client.delete(f'/transactions/{loan.id}/').status_code, 200)
+        left = Transaction.objects.filter(type='loan_recovered')
+        self.assertEqual([t.party_payment.loan_id for t in left], [keep.id])
+
+    def test_bulk_deleting_a_loan_deletes_its_recoveries(self):
+        loan = self.given(10000)
+        self.recover(3000, loan)
+        self.recover(1000, loan, day='2026-02-02')
+        response = self.client.post('/transactions/bulk-delete/',
+                                    {'transaction_ids': [loan.id]}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['deleted'], 3)
+        self.assertFalse(Transaction.objects.filter(type__in=['loan_given', 'loan_recovered']).exists())
+
+    # K7
+    def test_changing_a_loans_person_moves_its_recoveries(self):
+        loan = self.given(10000)
+        self.recover(3000, loan)
+        response = self.edit(loan, person=self.rafiq.id)
+        self.assertEqual(response.status_code, 200, response.content)
+        recovery = Transaction.objects.get(type='loan_recovered')
+        self.assertEqual(recovery.party_payment.person_id, self.rafiq.id)
+        self.assertEqual(self.sides(self.rafiq)['receivable'], 7000)
+        self.assertEqual(self.sides(self.ali.person)['receivable'], 0)
+
+    # K8b
+    def test_a_loans_type_is_locked_once_it_has_a_recovery(self):
+        loan = self.given(10000)
+        open_loan = self.given(5000)
+        self.recover(3000, loan)
+        response = self.edit(loan, type='loan_received')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('type', response.json())
+        self.assertEqual(self.edit(open_loan, type='loan_received').status_code, 200)
+
+    def test_the_list_says_what_each_loan_has_had_repaid(self):
+        loan = self.given(10000)
+        self.recover(3000, loan)
+        rows = self.client.get(f'/transactions/?person={self.ali.person.id}&type=loan_given').json()
+        rows = rows.get('results', rows) if isinstance(rows, dict) else rows
+        self.assertEqual([(r['id'], r['loan_repaid']) for r in rows], [(loan.id, 3000)])
+
+    def test_an_edit_that_keeps_the_loans_amount_and_date_goes_through(self):
+        loan = self.given(10000, day=(2026, 1, 10))
+        self.recover(3000, loan, day='2026-01-15')
+        self.assertEqual(self.edit(loan, amount=10000, date='2026-01-10',
+                                   notes='rechecked').status_code, 200)
+
+    def test_a_recovery_takes_its_person_from_the_loan(self):
+        loan = self.given(10000)
+        response = self.client.post('/transactions/', {
+            'type': 'loan_recovered', 'amount': 2000, 'date': '2026-02-01',
+            'account': self.account.id, 'payment_method': 'cash', 'loan': loan.id,
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.content)
+        recovery = Transaction.objects.get(pk=response.json()['id'])
+        self.assertEqual(recovery.party_payment.person_id, self.ali.person_id)
+        self.assertEqual(self.sides(self.ali.person)['receivable'], 8000)
+
+    def test_moving_a_recovery_to_another_loan_moves_its_person(self):
+        loan = self.given(10000)
+        other = self.loan('loan_given', 5000, self.rafiq)
+        recovery = Transaction.objects.get(pk=self.recover(2000, loan).json()['id'])
+        response = self.client.patch(f'/transactions/{recovery.id}/', {'loan': other.id}, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        recovery.refresh_from_db()
+        self.assertEqual((recovery.party_payment.loan_id, recovery.party_payment.person_id),
+                         (other.id, self.rafiq.id))
+
+    def test_a_loan_with_no_person_cannot_be_recovered_against(self):
+        response = self.client.post('/transactions/', {
+            'type': 'loan_given', 'amount': 5000, 'date': '2026-01-01',
+            'account': self.account.id, 'payment_method': 'cash'}, format='json')
+        self.assertEqual(response.status_code, 201, response.content)
+        old = Transaction.objects.get(pk=response.json()['id'])
+        response = self.client.post('/transactions/', {
+            'type': 'loan_recovered', 'amount': 1000, 'date': '2026-02-01',
+            'account': self.account.id, 'payment_method': 'cash', 'loan': old.id,
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('no person', response.json()['loan'][0])
+
+    def test_the_list_says_who_each_loan_is_with(self):
+        loan = self.given(10000)
+        rows = self.client.get('/transactions/?type=loan_given').json()
+        rows = rows.get('results', rows) if isinstance(rows, dict) else rows
+        self.assertEqual([(r['id'], r['loan_person']) for r in rows],
+                         [(loan.id, {'id': self.ali.person_id, 'name': 'Ali Traders'})])

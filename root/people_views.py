@@ -2,7 +2,8 @@
 /people/: one record per person, with their roles and both sides of their
 khaata (register #29). The rules live in root/people.py.
 """
-from accounts.settlement import settle_person_sides
+from accounts.khaata.sources import role_side
+from accounts.settlement import settle_sides
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.filters import SearchFilter
@@ -12,7 +13,7 @@ from rest_framework.viewsets import ModelViewSet
 
 from .models import Person
 from .people import (
-    HasPeopleAccess, PeopleError, change_role, delete_person, delete_preview,
+    ROLES, HasPeopleAccess, PeopleError, change_role, delete_person, delete_preview,
     duplicates, has_records, is_walk_in, last_activity, merge, side_balances,
 )
 from .serializers import (
@@ -100,9 +101,11 @@ class PersonViewSet(ModelViewSet):
 
     def _detail(self, business, person, code=status.HTTP_200_OK):
         context = self._with_money(business, [person])
-        sides = settle_person_sides(business.id, [person.id]).get(person.id) or {}
+        # Each role shows its side of the person's khaata (plan R4).
+        sides = settle_sides(business.id, [person.id]).get(person.id) or {}
         context['role_balances'] = {
-            kind: round(khaata.balance) for kind, khaata in sides.items() if khaata is not None}
+            kind: round(sides[role_side(kind)].balance)
+            for kind in ROLES if sides.get(role_side(kind)) is not None}
         return Response(PersonDetailSerializer(person, context=context).data, status=code)
 
     def retrieve(self, request, *args, **kwargs):

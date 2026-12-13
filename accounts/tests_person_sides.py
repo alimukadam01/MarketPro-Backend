@@ -34,7 +34,7 @@ class PersonSidesFixture(LoanFixture):
     def opening(self, person, side, amount, day=(2025, 12, 31)):
         return PartyOpeningBalance.objects.create(
             business=self.business, person=person, side=side,
-            kind=PartyOpeningBalance.opening_kind(person, side),
+            pool_side=PartyOpeningBalance.opening_pool_side(person, side),
             amount=amount, as_of_date=datetime.date(*day))
 
     def pay(self, **body):
@@ -52,7 +52,7 @@ class OpeningOnThePersonTests(PersonSidesFixture):
 
     def test_a_customers_payable_opening_is_an_advance_the_next_sale_uses(self):
         row = self.opening(self.ali.person, 'payable', 5000)
-        self.assertEqual(row.kind, 'customer')
+        self.assertEqual(row.pool_side, 'receivable')
         self.assertEqual(self.sides(self.ali.person), (0, 5000))
         self.sell(8000)
         self.assertEqual(self.sides(self.ali.person), (3000, 0))
@@ -60,7 +60,7 @@ class OpeningOnThePersonTests(PersonSidesFixture):
     def test_with_both_roles_the_payable_opening_waits_for_its_own_side(self):
         Supplier.objects.create(business=self.business, person=self.ali.person)
         row = self.opening(self.ali.person, 'payable', 5000)
-        self.assertEqual(row.kind, 'supplier')
+        self.assertEqual(row.pool_side, 'payable')
         self.sell(8000)
         self.assertEqual(self.sides(self.ali.person), (8000, 5000))
 
@@ -73,8 +73,8 @@ class OpeningOnThePersonTests(PersonSidesFixture):
         row = PartyOpeningBalance.objects.create(
             business=self.business, customer=self.ali, amount=-2500,
             as_of_date=datetime.date(2025, 12, 31))
-        self.assertEqual((row.person_id, row.side, row.kind, row.amount),
-                         (self.ali.person.id, 'payable', 'customer', 2500))
+        self.assertEqual((row.person_id, row.side, row.pool_side, row.amount),
+                         (self.ali.person.id, 'payable', 'receivable', 2500))
         self.assertEqual(self.ali.opening_balance.amount, -2500)
 
     def test_the_person_page_shows_each_role_balance_for_deactivating(self):
@@ -123,8 +123,8 @@ class KhaataBySideTests(PersonSidesFixture):
         self.assertEqual([(row['side'], row['description'], row['naam'], row['jama'])
                           for row in sale],
                          [('receivable', 'Sales invoice', 8000, 0),
-                          ('receivable', 'Advance applied · Customer Payment of 01/04/2026', 0, 5000),
-                          ('payable', 'Advance used · Customer Payment of 01/04/2026', 0, 5000)])
+                          ('receivable', 'Advance applied · Payment Received of 01/04/2026', 0, 5000),
+                          ('payable', 'Advance used · Payment Received of 01/04/2026', 0, 5000)])
         self.assertEqual(ledger['closing_balance'], {'receivable': 3000, 'payable': 0})
         self.assertEqual(self.sides(self.ali.person), (3000, 0))
 
@@ -137,13 +137,24 @@ class PayingBackAnAdvanceTests(PersonSidesFixture):
             f'/accounting-kpis/settleable-items/?person_id={self.ali.person.id}&direction=out').json()
         self.assertEqual((items['has_role'], items['advance']['room']), (False, 5000))
 
-        too_much = self.pay(person=self.ali.person.id, direction='out', amount=6000)
-        self.assertEqual(too_much.status_code, 400)
-
         response = self.pay(person=self.ali.person.id, direction='out', amount=5000)
         self.assertEqual(response.status_code, 201, response.content)
         self.assertEqual([row['type'] for row in response.json()], ['sales_return_refund'])
         self.assertEqual(self.sides(self.ali.person), (0, 0))
+
+    def test_paying_past_the_advance_goes_on_account_without_the_role(self):
+        # A person payment belongs to the person (plan R3): beyond the
+        # advance, the money is a Payment Made even with no supplier role.
+        self.opening(self.ali.person, 'payable', 5000)
+        response = self.pay(person=self.ali.person.id, direction='out', amount=6000)
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual([(row['type'], row['amount']) for row in response.json()],
+                         [('sales_return_refund', 5000), ('payment_made', 1000)])
+        payment = Transaction.objects.get(type='payment_made')
+        self.assertEqual((payment.party_payment.person_id, payment.party_payment.supplier_id),
+                         (self.ali.person.id, None))
+        # The 1,000 runs the Payable side past zero: Ali owes it back.
+        self.assertEqual(self.sides(self.ali.person), (1000, 0))
 
     def test_a_mixed_payable_is_paid_as_a_refund_and_a_supplier_payment(self):
         supplier = Supplier.objects.create(business=self.business, person=self.ali.person)
@@ -155,10 +166,10 @@ class PayingBackAnAdvanceTests(PersonSidesFixture):
         response = self.pay(supplier=supplier.id, amount=25000, date='2026-06-01')
         self.assertEqual(response.status_code, 201, response.content)
         self.assertEqual(sorted((row['type'], row['amount']) for row in response.json()),
-                         [('sales_return_refund', 5000), ('supplier_payment', 20000)])
+                         [('payment_made', 20000), ('sales_return_refund', 5000)])
         self.assertEqual(self.sides(self.ali.person), (0, 0))
         self.assertEqual(
-            Transaction.objects.filter(type__in=['sales_return_refund', 'supplier_payment'])
+            Transaction.objects.filter(type__in=['sales_return_refund', 'payment_made'])
             .values('payment_group').distinct().count(), 1)
 
 

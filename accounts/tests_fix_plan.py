@@ -86,7 +86,7 @@ class BalanceOnEveryRowTests(BookFixture):
     def test_each_row_carries_the_balance_after_it(self):
         self.money('other_income', 10000, day=DAY - datetime.timedelta(days=1))
         self.money('other_income', 5000)
-        self.money('supplier_payment', 3000, account=self.bank, status='PEN')
+        self.money('payment_made', 3000, account=self.bank, status='PEN')
         self.money('expense', 1000)
         self.money('transfer', 4000, transfer_account=self.bank)
         book = day_book(self.business.id, DAY)
@@ -156,9 +156,10 @@ class DebitAndCreditBySideTests(BookFixture):
                          [('Purchase invoice', 0, 30000), ('Payment made', 10000, 0)])
 
     def test_every_party_type_lands_by_its_effect(self):
+        from .khaata.types import TYPES
         from .utils import _debit_credit
-        for txn_type, (party, effect, _) in Transaction.PARTY_EFFECTS.items():
-            side = 'receivable' if party == 'customer' else 'payable'
+        for txn_type, spec in TYPES.items():
+            side, effect = spec.side, spec.effect
             row = {'naam': 0, 'jama': 0}
             row['naam' if effect == 'adds' else 'jama'] = 100
             debit, credit = _debit_credit(row, side)
@@ -284,7 +285,7 @@ class InvoicePaysItselfFirstTests(KhaataOrderFixture):
     covers what they leave unpaid (owner's rule, 27 Nov 2026). So an invoice
     the advance covers can still be paid on its own, the advance stays, and
     the khaata shows no advance moving. A payment can't be dated before its
-    invoice: money paid ahead is a Customer or Supplier Payment.
+    invoice: money paid ahead is a Payment Received or Payment Made.
     """
 
     def advance(self, amount, day='2026-03-01'):
@@ -328,8 +329,8 @@ class InvoicePaysItselfFirstTests(KhaataOrderFixture):
         self.assertEqual([(r[1], r[2], r[4], r[5]) for r in rows], [
             ('payable', 'On-account payment · advance', 0, 10000),
             ('receivable', 'Sales invoice', 10000, 0),
-            ('receivable', 'Advance applied · Customer Payment of 01/03/2026', 0, 4000),
-            ('payable', 'Advance used · Customer Payment of 01/03/2026', 4000, 0),
+            ('receivable', 'Advance applied · Payment Received of 01/03/2026', 0, 4000),
+            ('payable', 'Advance used · Payment Received of 01/03/2026', 4000, 0),
             ('receivable', 'Payment received', 0, 6000),
         ])
         self.assertEqual(ledger['closing_balance'], {'receivable': 0, 'payable': 6000})
@@ -343,8 +344,8 @@ class InvoicePaysItselfFirstTests(KhaataOrderFixture):
         invoice_rows = [(r[1], r[2], r[4], r[5]) for r in rows if r[3] == 'INV-54']
         self.assertEqual(invoice_rows, [
             ('receivable', 'Sales invoice', 9000, 0),
-            ('receivable', 'Advance applied · Customer Payment of 01/03/2026', 0, 4500),
-            ('payable', 'Advance used · Customer Payment of 01/03/2026', 4500, 0),
+            ('receivable', 'Advance applied · Payment Received of 01/03/2026', 0, 4500),
+            ('payable', 'Advance used · Payment Received of 01/03/2026', 4500, 0),
             ('receivable', 'Payment received', 0, 4500),
         ])
         self.assertEqual(ledger['closing_balance'], {'receivable': 0, 'payable': 15500})
@@ -356,8 +357,8 @@ class InvoicePaysItselfFirstTests(KhaataOrderFixture):
         ledger, rows = self.rows(self.ali.person)
         self.assertEqual([(r[1], r[2], r[4], r[5]) for r in rows][1:], [
             ('receivable', 'Sales invoice', 4000, 0),
-            ('receivable', 'Advance applied · Customer Payment of 01/03/2026', 0, 4000),
-            ('payable', 'Advance used · Customer Payment of 01/03/2026', 4000, 0),
+            ('receivable', 'Advance applied · Payment Received of 01/03/2026', 0, 4000),
+            ('payable', 'Advance used · Payment Received of 01/03/2026', 4000, 0),
         ])
         self.assertEqual(ledger['closing_balance'], {'receivable': 0, 'payable': 6000})
 
@@ -366,7 +367,7 @@ class InvoicePaysItselfFirstTests(KhaataOrderFixture):
 
         response = self.sale_payment(invoice, 1000, '2026-03-04')
         self.assertEqual(response.status_code, 400)
-        self.assertIn('Customer Payment', response.json()['date'][0])
+        self.assertIn('Payment Received', response.json()['date'][0])
 
         response = self.client.post(f'/sales-invoices/{invoice.id}/payments/', {
             'amount': 1000, 'account': self.account.id, 'payment_method': 'cash',
@@ -387,7 +388,7 @@ class InvoicePaysItselfFirstTests(KhaataOrderFixture):
             'account': self.account.id, 'payment_method': 'cash',
             'purchase_invoice': invoice.id}, format='json')
         self.assertEqual(response.status_code, 400)
-        self.assertIn('Supplier Payment', response.json()['date'][0])
+        self.assertIn('Payment Made', response.json()['date'][0])
 
 
 class AdvanceNamesItsPaymentTests(KhaataOrderFixture):
@@ -400,18 +401,18 @@ class AdvanceNamesItsPaymentTests(KhaataOrderFixture):
         ledger, rows = self.rows(self.ali.person)
         self.assertEqual([(r[1], r[2], r[4], r[5]) for r in rows if r[3] == 'INV-60'], [
             ('receivable', 'Sales invoice', 6000, 0),
-            ('receivable', 'Advance applied · Customer Payment of 01/03/2026 (R-1)', 0, 3000),
-            ('payable', 'Advance used · Customer Payment of 01/03/2026 (R-1)', 3000, 0),
-            ('receivable', 'Advance applied · Customer Payment of 02/03/2026', 0, 3000),
-            ('payable', 'Advance used · Customer Payment of 02/03/2026', 3000, 0),
+            ('receivable', 'Advance applied · Payment Received of 01/03/2026 (R-1)', 0, 3000),
+            ('payable', 'Advance used · Payment Received of 01/03/2026 (R-1)', 3000, 0),
+            ('receivable', 'Advance applied · Payment Received of 02/03/2026', 0, 3000),
+            ('payable', 'Advance used · Payment Received of 02/03/2026', 3000, 0),
         ])
         self.assertEqual(ledger['closing_balance'], {'receivable': 0, 'payable': 2000})
         self.assertClosesOnTheCards(self.ali.person, ledger)
 
     def test_a_supplier_advance_names_the_supplier_payment(self):
-        self.party_txn('supplier_payment', 4000, (2026, 1, 5))
+        self.party_txn('payment_made', 4000, (2026, 1, 5))
         self.purchase('PI-60', 10000, (2026, 2, 1))
         ledger, rows = self.rows(self.jotun.person)
-        self.assertIn(('payable', 'Advance applied · Supplier Payment of 05/01/2026', 4000, 0),
+        self.assertIn(('payable', 'Advance applied · Payment Made of 05/01/2026', 4000, 0),
                       [(r[1], r[2], r[4], r[5]) for r in rows])
         self.assertClosesOnTheCards(self.jotun.person, ledger)

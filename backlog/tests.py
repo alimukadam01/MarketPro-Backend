@@ -386,7 +386,7 @@ class EntryAndReviewTests(BacklogFixture):
         cash = MoneyAccount.objects.create(business=self.business, name='Counter', type='cash', is_default=True)
         # PKR 10,000 the customer paid on account, before this bill.
         money = Transaction.objects.create(
-            business=self.business, account=cash, type='customer_receipt', amount=10000,
+            business=self.business, account=cash, type='payment_received', amount=10000,
             date=datetime.date(2019, 1, 1), status='C', payment_method='cash')
         PartyPayment.objects.create(business=self.business, transaction=money, customer=self.customer)
 
