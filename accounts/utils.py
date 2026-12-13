@@ -1,4 +1,5 @@
 from collections import defaultdict
+from itertools import count
 from datetime import date as date_cls, timedelta
 
 from django.db.models import F, Q, Sum
@@ -630,6 +631,29 @@ def _debit_credit(row, side):
     return row['naam'], row['jama']
 
 
+# The both-sides view's side for a row that moves both sides at once: an
+# advance applied (owner, 13 Dec 2026). Its `parts` say how far it moves each.
+BOTH = 'both'
+
+
+def _both_debit_credit(parts):
+    """Debit and Credit of a row on both sides: each side's part as that side
+    books it, so lowering Receivable is a Credit and lowering Payable a Debit."""
+    debit = credit = 0
+    for side, part in parts.items():
+        d, c = _debit_credit({'naam': max(part, 0), 'jama': max(-part, 0)}, side)
+        debit += d
+        credit += c
+    return debit, credit
+
+
+def _moves(row, key):
+    """How far a row moves side `key` (None: a one-side ledger's only side)."""
+    if row.get('side') == BOTH:
+        return row['parts'].get(key, 0)
+    return row['naam'] - row['jama'] if row.get('side') == key else 0
+
+
 # Working keys of the walk, never sent.
 WALK_KEYS = ('_seq', '_order', '_invoice', '_for')
 
@@ -646,7 +670,10 @@ def _finish_ledger(rows, date_from, date_to, sides=None, side=None):
     for row in rows:
         for key in WALK_KEYS:
             row.pop(key, None)
-        row['debit'], row['credit'] = _debit_credit(row, row.get('side') or side)
+        if row.get('side') == BOTH:
+            row['debit'], row['credit'] = _both_debit_credit(row['parts'])
+        else:
+            row['debit'], row['credit'] = _debit_credit(row, row.get('side') or side)
 
     keys = sides or [None]
     brought_forward = {key: 0 for key in keys}
@@ -654,14 +681,16 @@ def _finish_ledger(rows, date_from, date_to, sides=None, side=None):
         cutoff = date_from.isoformat()
         for row in rows:
             if row['date'] < cutoff:
-                brought_forward[row.get('side')] += row['naam'] - row['jama']
+                for key in keys:
+                    brought_forward[key] += _moves(row, key)
         rows = [row for row in rows if row['date'] >= cutoff]
     if date_to:
         rows = [row for row in rows if row['date'] <= date_to.isoformat()]
 
     running = dict(brought_forward)
     for row in rows:
-        running[row.get('side')] += row['naam'] - row['jama']
+        for key in keys:
+            running[key] += _moves(row, key)
         if sides:
             for key in sides:
                 row[f'{key}_balance'] = running[key]
@@ -734,8 +763,33 @@ def person_ledger(business_id, person, side='both', date_from=None, date_to=None
     rows = _person_side_rows(business_id, person)
     if side in SIDES:
         rows = [row for row in rows if row.pop('side') == side]
+        for row in rows:
+            row.pop('_pair', None)
         return _finish_ledger(rows, date_from, date_to, side=side)
-    return _finish_ledger(rows, date_from, date_to, sides=list(SIDES))
+    return _finish_ledger(_merge_pairs(rows), date_from, date_to, sides=list(SIDES))
+
+
+def _merge_pairs(rows):
+    """
+    The both-sides view shows an advance applied as one row (owner, 13 Dec
+    2026): it lowers Receivable and Payable together, a Credit on Receivable
+    and a Debit on Payable, where it used to be two rows, one per side. Each
+    one-side view keeps its own side's row.
+    """
+    out, merged = [], {}
+    for row in rows:
+        pair = row.pop('_pair', None)
+        if pair is None:
+            out.append(row)
+            continue
+        part = row['naam'] - row['jama']
+        if pair in merged:
+            parts = merged[pair]['parts']
+            parts[row['side']] = parts.get(row['side'], 0) + part
+            continue
+        merged[pair] = {**row, 'side': BOTH, 'parts': {row['side']: part}}
+        out.append(merged[pair])
+    return out
 
 
 def _person_side_rows(business_id, person):
@@ -759,6 +813,9 @@ def _person_side_rows(business_id, person):
     """
     type_labels = dict(Transaction.TYPE_CHOICES)
     out = []
+    # Ties the two halves of each advance applied (one per side), which the
+    # both-sides view shows as one row (_merge_pairs).
+    pairs = count(1)
     for own in SIDES:
         other = OTHER_SIDE[own]
         payment_label = type_labels[PERSON_PAYMENT[own]]
@@ -837,20 +894,21 @@ def _person_side_rows(business_id, person):
             other_part = round(other_after) - round(other_before)
             if other_part < 0 <= own_part:
                 # A row that uses up an advance (owner, 28 Nov 2026): it shows
-                # at its full amount on its own side, then the advance moves
-                # across as its own pair - applied on this side, used on the
-                # other - the way an accountant books it, each pair naming the
+                # at its full amount on its own side, then the advance is
+                # applied - lowering this side and the other - each naming the
                 # payment the advance came from. Same balances as showing only
-                # the part the advance didn't cover.
+                # the part the advance didn't cover. One row per side here;
+                # the both-sides view shows the two as one (13 Dec 2026).
                 out.append(_part_row(row, own, own_part - other_part, description))
                 # The invoice is in the reference, so the rows name only the
                 # advance: "Advance applied · Payment Received of 01/03/2026".
                 for source, used in use_advances(-other_part):
                     origin = f' · {source}' if source else ''
-                    out.append(_part_row(
-                        row, own, -used, f'Advance applied{origin}'))
-                    out.append(_part_row(
-                        row, other, -used, f'Advance used{origin}'))
+                    pair = next(pairs)
+                    out.append({**_part_row(
+                        row, own, -used, f'Advance applied{origin}'), '_pair': pair})
+                    out.append({**_part_row(
+                        row, other, -used, f'Advance applied{origin}'), '_pair': pair})
                 return True
             for part_side, part in ((own, own_part), (other, other_part)):
                 if not part:
@@ -902,11 +960,18 @@ def _person_side_rows(business_id, person):
                 before = round(sum(held.values()))
                 used = held.pop(invoice)
                 released = round(sum(held.values())) - before
+                start = len(out)
                 walk(row, -used, f'Advance applied · {origin}',
                      past_zero=paid[0][0] + ' · advance')
                 if released:
-                    out.append(_part_row(
-                        row, other, released, f'Advance used · {origin}'))
+                    pair = next(pairs)
+                    for applied in out[start:]:
+                        if (applied['side'] == own and '_pair' not in applied
+                                and applied['description'] == f'Advance applied · {origin}'):
+                            applied['_pair'] = pair
+                            break
+                    out.append({**_part_row(
+                        row, other, released, f'Advance applied · {origin}'), '_pair': pair})
         # Every kept invoice is in `rows` and comes after its advance, and
         # every invoice's own payments clear what waits for them, so `held`
         # and `waiting` are empty here and each side closes on the card's

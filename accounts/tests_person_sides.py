@@ -123,10 +123,41 @@ class KhaataBySideTests(PersonSidesFixture):
         self.assertEqual([(row['side'], row['description'], row['naam'], row['jama'])
                           for row in sale],
                          [('receivable', 'Sales invoice', 8000, 0),
-                          ('receivable', 'Advance applied · Payment Received of 01/04/2026', 0, 5000),
-                          ('payable', 'Advance used · Payment Received of 01/04/2026', 0, 5000)])
+                          ('both', 'Advance applied · Payment Received of 01/04/2026', 0, 5000)])
         self.assertEqual(ledger['closing_balance'], {'receivable': 3000, 'payable': 0})
         self.assertEqual(self.sides(self.ali.person), (3000, 0))
+
+    def test_an_advance_applied_is_one_row_lowering_both_sides(self):
+        """Owner, 13 Dec 2026: one row, not an applied and a used row."""
+        self.sell(10000)
+        self.pay(customer=self.ali.id, amount=15000)
+        self.sell(8000, day=(2026, 5, 1), number='SI-2')
+        ledger = person_ledger(self.business.id, self.ali.person, side='both')
+        applied = [row for row in ledger['rows'] if row['description'].startswith('Advance')]
+        self.assertEqual(len(applied), 1)
+        row = applied[0]
+        self.assertEqual((row['side'], row['description'], row['debit'], row['credit']),
+                         ('both', 'Advance applied · Payment Received of 01/04/2026', 5000, 5000))
+        self.assertEqual(row['parts'], {'receivable': -5000, 'payable': -5000})
+        self.assertEqual((row['receivable_balance'], row['payable_balance']), (3000, 0))
+        self.assertEqual(ledger['closing_balance'], {'receivable': 3000, 'payable': 0})
+
+        # Each one-side view keeps its own row, named the same.
+        for side, debit, credit in (('receivable', 0, 5000), ('payable', 5000, 0)):
+            one = person_ledger(self.business.id, self.ali.person, side=side)
+            rows = [r for r in one['rows'] if r['description'].startswith('Advance')]
+            self.assertEqual([(r['description'], r['debit'], r['credit']) for r in rows],
+                             [('Advance applied · Payment Received of 01/04/2026', debit, credit)])
+            self.assertNotIn('_pair', rows[0])
+
+    def test_a_date_range_after_the_advance_carries_both_sides_in(self):
+        self.sell(10000)
+        self.pay(customer=self.ali.id, amount=15000)
+        self.sell(8000, day=(2026, 5, 1), number='SI-2')
+        ledger = person_ledger(self.business.id, self.ali.person, side='both',
+                               date_from=datetime.date(2026, 5, 2))
+        self.assertEqual(ledger['rows'], [])
+        self.assertEqual(ledger['brought_forward'], {'receivable': 3000, 'payable': 0})
 
 
 class PayingBackAnAdvanceTests(PersonSidesFixture):
