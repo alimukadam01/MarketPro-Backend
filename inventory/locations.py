@@ -242,7 +242,11 @@ def _move(item, source, target, quantity, capped):
 
 
 def _locked_items(business_id, item_ids):
-    items = (InventoryItem.objects.select_for_update()
+    # of=('self',): lock the stock rows only. product is nullable, so
+    # select_related joins it with a LEFT OUTER JOIN, and PostgreSQL refuses
+    # FOR UPDATE on the nullable side of one (SQLite ignores the lock, which
+    # is why the tests never saw it). Every transfer failed with a 500.
+    items = (InventoryItem.objects.select_for_update(of=('self',))
              .filter(business_id=business_id, pk__in=item_ids)
              .select_related('product__base'))
     return {item.pk: item for item in items}
@@ -328,7 +332,8 @@ def make_default(location):
         old = (Location.objects.select_for_update()
                .filter(business_id=location.business_id, is_default=True).first())
         if old is not None:
-            items = list(InventoryItem.objects.select_for_update()
+            # of=('self',): see _locked_items.
+            items = list(InventoryItem.objects.select_for_update(of=('self',))
                          .filter(business_id=location.business_id).select_related('product__base'))
             stored = stored_totals(location.business_id)
             remainders = {item: item.quantity - stored.get(item.pk, 0) for item in items}
