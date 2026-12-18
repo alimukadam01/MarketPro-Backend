@@ -29,7 +29,7 @@ from datetime import datetime
 
 from django.db.models import Q, Sum
 
-from .khaata.sources import sources_on
+from .khaata.sources import source_named, sources_on
 from .khaata.types import PAYABLE, PERSON_PAYMENT, RECEIVABLE, TYPES
 from .models import PartyPayment, Transaction
 from .settlement import settle
@@ -154,6 +154,51 @@ def sales_money(business_id, date_from=None, date_to=None):
 
 def purchase_money(business_id, date_from=None, date_to=None):
     return side_money(business_id, PAYABLE, date_from, date_to)
+
+
+def person_payments_onto(business_id, source_name, document_ids, date_from=None, date_to=None):
+    """
+    How much of the person payments dated in the period the khaata settled
+    onto these documents. Added to the payments that name them, it is what
+    was paid on the rows a search or a filter selects.
+    """
+    source = source_named(source_name)
+    wanted = set(document_ids)
+    if not wanted:
+        return 0.0
+    payments = Transaction.objects.filter(
+        business_id=business_id, type=PERSON_PAYMENT[source.side]).cleared()
+    if date_from:
+        payments = payments.filter(date__gte=date_from)
+    if date_to:
+        payments = payments.filter(date__lte=date_to)
+    person_ids = set(
+        PartyPayment.objects
+        .filter(transaction__in=payments, person__isnull=False)
+        .values_list('person_id', flat=True))
+    if not person_ids:
+        return 0.0
+    return round(sum(
+        applied
+        for settlement in settle(business_id, source.side, person_ids).values()
+        for credit, debt, applied in settlement.matches
+        if credit.kind == 'payment' and _in_period(credit.date, date_from, date_to)
+        and debt.kind == 'invoice' and debt.source == source_name and debt.id in wanted), 2)
+
+
+def unpaid_on_documents(business_id, source_name):
+    """
+    What is still unpaid, as of today, on every document of this source:
+    after its own payments and what the khaata settled onto it. Drafts and
+    cancelled documents are not debts, so they are not in it, and neither is
+    anything else on the khaata (openings, loans, notes, advances).
+    """
+    source = source_named(source_name)
+    return round(sum(
+        debt.remaining
+        for settlement in settle(business_id, source.side).values()
+        for debt in settlement.debts
+        if debt.kind == 'invoice' and debt.source == source_name), 2)
 
 
 def money_trend_rows(business_id, side, date_from=None, date_to=None, moment=False):

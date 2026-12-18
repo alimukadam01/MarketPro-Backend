@@ -129,7 +129,7 @@ class PeriodSwitchTests(TestCase):
         self.assertEqual([row['invoice_number'] for row in rows], ['S-1'])
         self.assertEqual(len(self.get('/sales-invoices/')), 2)
 
-    def test_payments_received_counts_person_payments_only_when_unfiltered(self):
+    def test_payments_received_counts_what_the_khaata_settled_searched_or_not(self):
         mine = self.sale('S-ALI', 2000, self.today, customer=self.ali)
         self.sale('S-WALK', 1000, self.today)
         receipt = SalesReceipt.objects.create(sales_invoice=mine, amount=700)
@@ -146,9 +146,58 @@ class PeriodSwitchTests(TestCase):
         searched = self.get('/sales-invoices/summary/', period='today', search='Ali')
         self.assertTrue(searched['filtered'])
         self.assertEqual(searched['sales_invoiced'], 2000)
-        self.assertEqual(searched['payments_received'], 700)
+        # 700 names the invoice; the khaata settled 300 onto it.
+        self.assertEqual(searched['payments_received'], 1000)
         self.assertIsNone(searched['advances_received'])
         self.assertIsNone(searched['loans_recovered'])
+
+    def test_a_search_counts_only_money_settled_on_the_matches_in_the_period(self):
+        # 500 to the older invoice, then 400 of the 900 to the newer one.
+        self.sale('S-OLD', 500, self.last_year, customer=self.ali)
+        self.sale('S-NEW', 2000, self.today, customer=self.ali)
+        self.person_money('payment_received', 100, self.last_year, self.ali)
+        self.person_money('payment_received', 800, self.today, self.ali)
+
+        def received(**params):
+            return self.get('/sales-invoices/summary/', **params)['payments_received']
+
+        self.assertEqual(received(search='S-NEW', period='today'), 400)
+        self.assertEqual(received(search='S-OLD', period='today'), 400)
+        self.assertEqual(received(search='S-OLD'), 500)
+        self.assertEqual(received(search='S-OLD', period='custom',
+                                  date_from=self.last_year.isoformat(),
+                                  date_to=self.last_year.isoformat()), 100)
+        self.assertEqual(received(search='nothing matches'), 0)
+
+    def test_drafts_are_left_out_of_the_invoice_cards(self):
+        self.sale('S-1', 1000, self.today)
+        self.sale('S-D', 600, self.today, status='D')
+        sales = self.get('/sales-invoices/summary/', period='today')
+        self.assertEqual((sales['sales_invoiced'], sales['invoices_raised'],
+                          sales['average_order_value']), (1000, 1, 1000))
+
+        for number, total, status in (('P-1', 4000, 'R'), ('P-D', 900, 'D')):
+            PurchaseInvoice.objects.create(
+                business=self.business, supplier=self.supplier, invoice_number=number,
+                created_by=self.user, total=total, sub_total=total, status=status,
+                date_issued=self.at(self.today))
+        bought = self.get('/purchase-invoices/summary/', period='today')
+        self.assertEqual((bought['purchases_invoiced'], bought['invoices_raised']), (4000, 1))
+
+    def test_the_sales_chart_adds_up_to_sales_invoiced(self):
+        self.sale('S-1', 1000, self.today)
+        early = self.sale('S-EARLY', 250, self.today)
+        # Entered yesterday, dated today: still in today's chart.
+        SalesInvoice.objects.filter(pk=early.pk).update(
+            created_at=timezone.now() - timedelta(days=1))
+        self.sale('S-D', 600, self.today, status='D')
+        self.sale('S-X', 900, self.today, status='X')
+        self.person_money('payment_received', 5000, self.today, self.ali)
+
+        for period in ('today', 'week', 'month', 'year'):
+            trend = self.get('/sales-kpis/sales-trend/', period=period)['trend']
+            card = self.get('/sales-invoices/summary/', period=period)['sales_invoiced']
+            self.assertEqual((sum(b['value'] for b in trend), card), (1250, 1250), period)
 
     def test_a_custom_range_and_a_bad_period(self):
         self.sale('S-1', 1000, self.today)
@@ -182,6 +231,20 @@ class PeriodSwitchTests(TestCase):
         self.assertEqual(month['advances_paid'], 0)
         self.assertEqual(month['loans_repaid'], 0)
 
+    def test_pending_purchase_payment_is_what_purchase_invoices_are_owed(self):
+        for number, total, status in (('P-1', 4000, 'R'), ('P-D', 900, 'D'), ('P-X', 999, 'C')):
+            PurchaseInvoice.objects.create(
+                business=self.business, supplier=self.supplier, invoice_number=number,
+                created_by=self.user, total=total, sub_total=total, status=status,
+                date_issued=self.at(self.today))
+        self.person_money('payment_made', 1500, self.today, self.supplier)
+        # Owed, but not on a purchase: a loan and a customer's advance.
+        self.person_money('loan_received', 7000, self.today, self.ali)
+        self.person_money('payment_received', 300, self.today, self.ali)
+
+        self.assertEqual(
+            self.get('/purchases-kpis/total-pending-payment/')['total_payment'], 2500)
+
     def test_expense_summary_goes_by_when_it_was_paid(self):
         Expense.objects.create(business=self.business, name="Rent", category="kiraya", amount=50000)
         old = Expense.objects.create(business=self.business, name="Bill", category="bijli", amount=9000)
@@ -205,6 +268,16 @@ class PeriodSwitchTests(TestCase):
         self.assertEqual((today['money_in'], today['money_out']), (1200, 400))
         receipts = self.get('/transactions/summary/', period='today', type='payment_received')
         self.assertEqual((receipts['money_in'], receipts['money_out']), (1200, 0))
+
+    def test_cash_adjustments_count_by_their_sign_as_in_the_book(self):
+        self.money('payment_received', 1200, self.today)
+        self.money('cash_adjustment', 50, self.today)
+        self.money('cash_adjustment', -80, self.today)
+
+        today = self.get('/transactions/summary/', period='today')
+        self.assertEqual((today['money_in'], today['money_out']), (1250, 80))
+        book = self.get('/accounting-kpis/day-book/', date=self.today.isoformat())['day_book']
+        self.assertEqual((book['total_money_in'], book['total_money_out']), (1250, 80))
 
     # -- dashboard charts, party card, book of business ------------------
 

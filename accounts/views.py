@@ -255,7 +255,9 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
         """
         Money in and money out across the rows the table shows - its search,
         its filters and the period. Cleared money only, as on every cash
-        figure; a transfer between the shop's own accounts is neither.
+        figure; a transfer between the shop's own accounts is neither. A cash
+        adjustment is signed, and counts as in or out by its sign, as in the
+        Book of Business (owner, 19 Dec 2026).
         """
         business = get_active_business(request)
         if not business:
@@ -265,10 +267,15 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
 
         period, start, end = period_from_params(request.query_params)
         cleared = self.filter_queryset(self.get_queryset()).cleared()
-        money_in = cleared.filter(type__in=Transaction.IN_TYPES).aggregate(
-            total=Sum('amount'))['total'] or 0
-        money_out = cleared.filter(type__in=Transaction.OUT_TYPES).aggregate(
-            total=Sum('amount'))['total'] or 0
+        adjustments = cleared.filter(type='cash_adjustment')
+
+        def total(rows):
+            return rows.aggregate(total=Sum('amount'))['total'] or 0
+
+        money_in = (total(cleared.filter(type__in=Transaction.IN_TYPES))
+                    + total(adjustments.filter(amount__gt=0)))
+        money_out = (total(cleared.filter(type__in=Transaction.OUT_TYPES))
+                     - total(adjustments.filter(amount__lt=0)))
         return Response({
             'money_in': round(money_in),
             'money_out': round(money_out),

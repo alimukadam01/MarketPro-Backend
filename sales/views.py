@@ -22,10 +22,12 @@ from root.periods import (
 from root.utils import get_active_business
 from inventory.models import InventoryItem
 from accounts.models import PartyPayment, Transaction
-from accounts.money import money_trend_rows, purchase_money, sales_money
+from accounts.money import (
+    money_trend_rows, person_payments_onto, purchase_money, sales_money, unpaid_on_documents,
+)
 from accounts.khaata.types import RECEIVABLE
 from accounts.settlement import attach_settlement
-from accounts.utils import month_bounds, payables
+from accounts.utils import month_bounds
 from .filters import (
     PurchaseInvoiceFilter, PurchaseQuotationFilter, ReturnedItemFilter, SalesInvoiceFilter,
 )
@@ -278,8 +280,9 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
             }, status=status.HTTP_400_BAD_REQUEST)
 
         period, start, end = period_from_params(request.query_params)
+        # A draft is not a purchase yet (owner, 19 Dec 2026).
         live = self.filter_queryset(self.get_queryset()).exclude(
-            status__in=PurchaseInvoice.CANCELLED_STATUSES)
+            status__in=PurchaseInvoice.CANCELLED_STATUSES + PurchaseInvoice.DRAFT_STATUSES)
         figures = live.aggregate(invoiced=Sum('total'), count=Count('id'))
         money = self._money_paid(request, business, start, end)
 
@@ -297,22 +300,25 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
         # Unfiltered: money paid in the period, split by what it settled
         # (accounts.money). A Payment Made that has settled no purchase yet is
         # an advance; one that settled a loan counts under loans. A search or
-        # a filter selects invoices, and an advance or a loan names none, so
-        # then only payments against the matching invoices can count, and the
-        # other two figures are left out.
+        # a filter selects invoices, so then the money is what was paid on the
+        # matching ones in the period: payments that name them, and person
+        # payments the khaata settled onto them (owner, 19 Dec 2026). An
+        # advance or a loan names no invoice, so those two are left out.
         if not is_filtered(request):
             return purchase_money(business.id, start, end).as_dict()
-        return {'money': round(self._named_money_paid(business, start, end)),
+        return {'money': round(self._money_paid_on_matches(business, start, end)),
                 'advances': None, 'loans': None}
 
-    def _named_money_paid(self, business, start, end):
+    def _money_paid_on_matches(self, business, start, end):
         matched = self.filter_queryset_without_period(self.get_queryset())
         money = Transaction.objects.filter(
             business_id=business.id,
             purchase_receipt__purchase_invoice__in=matched,
         ).cleared()
-        return in_period(money, 'date', start, end).aggregate(
+        named = in_period(money, 'date', start, end).aggregate(
             total=Sum('amount'))['total'] or 0
+        return named + person_payments_onto(
+            business.id, 'purchase_invoice', matched.values_list('pk', flat=True), start, end)
 
     def get_serializer_class(self):
         method = self.request.method
@@ -653,7 +659,9 @@ class PurchasesKPIViewSet(GenericViewSet):
                     'detail': 'No active business exists. Please contact admin.'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            total_payment = payables(business.id)['total']
+            # Purchase invoices only (owner, 19 Dec 2026): no loans, opening
+            # balances or customers' advances, which the Ledgers Payable has.
+            total_payment = round(unpaid_on_documents(business.id, 'purchase_invoice'))
             return Response({
                 "total_payment": total_payment
             }, status=status.HTTP_200_OK)
@@ -721,10 +729,9 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
             }, status=status.HTTP_400_BAD_REQUEST)
 
         period, start, end = period_from_params(request.query_params)
+        # A draft is not a sale yet (owner, 19 Dec 2026).
         live = self.filter_queryset(self.get_queryset()).exclude(
-            status__in=SalesInvoice.CANCELLED_STATUSES)
-        # Avg drops the NULL totals of invoices with no lines, so an empty
-        # draft is not counted as an order worth nothing.
+            status__in=SalesInvoice.CANCELLED_STATUSES + SalesInvoice.DRAFT_STATUSES)
         figures = live.aggregate(
             invoiced=Sum('total'), average=Avg('total'), count=Count('id'))
         items = SalesInvoiceItem.objects.filter(sales_invoice__in=live).aggregate(
@@ -744,25 +751,28 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
         # Unfiltered: money received in the period, split by what it settled
         # (accounts.money). A Payment Received that has settled no sale yet is
         # an advance; one that settled a loan counts under loans. A search or
-        # a filter selects invoices, and an advance or a loan names none, so
-        # then only payments against the matching invoices can count, and the
-        # other two figures are left out.
+        # a filter selects invoices, so then the money is what was paid on the
+        # matching ones in the period: payments that name them, and person
+        # payments the khaata settled onto them (owner, 19 Dec 2026). An
+        # advance or a loan names no invoice, so those two are left out.
         if not is_filtered(request):
             money = sales_money(business.id, start, end).as_dict()
             return {'payments_received': money['money'],
                     'advances_received': money['advances'],
                     'loans_recovered': money['loans']}
-        return {'payments_received': round(self._named_money_received(business, start, end)),
+        return {'payments_received': round(self._money_received_on_matches(business, start, end)),
                 'advances_received': None, 'loans_recovered': None}
 
-    def _named_money_received(self, business, start, end):
+    def _money_received_on_matches(self, business, start, end):
         matched = self.filter_queryset_without_period(self.get_queryset())
         money = Transaction.objects.filter(
             business_id=business.id,
             sales_receipt__sales_invoice__in=matched,
         ).cleared()
-        return in_period(money, 'date', start, end).aggregate(
+        named = in_period(money, 'date', start, end).aggregate(
             total=Sum('amount'))['total'] or 0
+        return named + person_payments_onto(
+            business.id, 'sales_invoice', matched.values_list('pk', flat=True), start, end)
 
     def get_serializer_class(self):
         method = self.request.method
@@ -1312,11 +1322,13 @@ class SalesKPIViewSet(GenericViewSet):
     @action(['GET'], detail=False, url_name='sales-trend', url_path='sales-trend')
     def sales_trend(self, request):
         """
-        Sales money over the dashboard chart's period: by hour today, by day
-        for a week or a month, by week for a quarter, by month for a year.
+        Sales invoiced over the dashboard chart's period (owner, 19 Dec 2026),
+        the Sales Invoiced card's figure: by hour today, by day for a week or
+        a month, by week for a quarter, by month for a year.
 
-        Transaction.date carries no time, so today's hours go by when each
-        payment was entered.
+        date_issued holds no real time (by_date_then_number), so today's
+        hours go by when each invoice was entered; one entered on an earlier
+        day is put at the first hour, so the chart still adds up to the card.
         """
         business = get_active_business(request)
         if not business:
@@ -1326,14 +1338,18 @@ class SalesKPIViewSet(GenericViewSet):
 
         period, start, end = period_from_params(
             request.query_params, default='month', allowed=TREND_PERIODS)
-        # Sales money only: an advance is not a sale until it settles one, and
-        # a loan recovered never is (accounts.money).
+        invoices = in_period(
+            SalesInvoice.objects.filter(business_id=business.id).exclude(
+                status__in=SalesInvoice.CANCELLED_STATUSES + SalesInvoice.DRAFT_STATUSES),
+            'date_issued__date', start, end)
         if period == 'today':
-            trend = hourly_trend(money_trend_rows(
-                business.id, RECEIVABLE, start, end, moment=True))
+            midnight = timezone.localtime().replace(hour=0, minute=0, second=0, microsecond=0)
+            trend = hourly_trend(
+                (max(created, midnight), total)
+                for created, total in invoices.values_list('created_at', 'total'))
         else:
-            trend = daily_trend(money_trend_rows(
-                business.id, RECEIVABLE, start, end), period, start, end)
+            trend = daily_trend(
+                invoices.values_list('date_issued', 'total'), period, start, end)
         return Response({
             'trend': trend,
             'period': period_payload(period, start, end),
