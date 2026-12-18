@@ -121,7 +121,7 @@ class QueryCountTests(TestCase):
             '/money-accounts/',
             '/accounting-kpis/cash-in-hand/',
             '/accounting-kpis/day-book/?date=2026-05-10',
-            '/accounting-kpis/opening-balances/?party=customer',
+            '/accounting-kpis/opening-balances/?side=receivable',
             '/accounting-kpis/daily-summary/?date=2026-05-10',
         )
 

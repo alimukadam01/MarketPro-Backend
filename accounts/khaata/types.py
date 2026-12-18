@@ -52,14 +52,6 @@ TYPES = {
     'set_off_payable':        KhaataType(PAYABLE, 'settles', 'set_off', PERSON),
 }
 
-# The two on-account payment codes before the person payments replaced them
-# (accounts migration 0013 renames every stored row). Old audit events still
-# carry them, so their labels are kept where audit history is shown.
-RENAMED = {
-    'customer_receipt': 'payment_received',
-    'supplier_payment': 'payment_made',
-}
-
 # The person payment on each side.
 PERSON_PAYMENT = {RECEIVABLE: 'payment_received', PAYABLE: 'payment_made'}
 

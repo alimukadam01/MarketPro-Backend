@@ -791,8 +791,7 @@ class AccountingKPIViewSet(GenericViewSet):
     def opening_balances(self, request):
         """
         People still carrying an unsettled opening balance, with what is left
-        on it. ?side=payable (default) or ?side=receivable; the older
-        ?party=supplier or ?party=customer still names the role's side.
+        on it. ?side=payable (default) or ?side=receivable.
 
         Separate from payables/receivables on purpose: those are the whole
         relationship including invoices, while an on-account payment settles
@@ -803,8 +802,7 @@ class AccountingKPIViewSet(GenericViewSet):
             return guard_error
 
         params = request.query_params
-        side = params.get('side') or {
-            'customer': 'receivable', 'supplier': 'payable'}.get(params.get('party', 'supplier'))
+        side = params.get('side', 'payable')
         if side not in ('receivable', 'payable'):
             return Response({'detail': 'Bad Request.'},
                             status=status.HTTP_400_BAD_REQUEST)
