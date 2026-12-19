@@ -228,14 +228,14 @@ class PeriodSwitchTests(TestCase):
         self.assertEqual(month['payments_made'], 2500)
         self.assertEqual(month['advances_paid'], 0)
 
-    def test_pending_purchase_payment_is_what_purchase_invoices_are_owed(self):
+    def test_pending_purchase_payment_leaves_out_people_who_are_not_suppliers(self):
         for number, total, status in (('P-1', 4000, 'R'), ('P-D', 900, 'D'), ('P-X', 999, 'C')):
             PurchaseInvoice.objects.create(
                 business=self.business, supplier=self.supplier, invoice_number=number,
                 created_by=self.user, total=total, sub_total=total, status=status,
                 date_issued=self.at(self.today))
         self.person_money('payment_made', 1500, self.today, self.supplier)
-        # Owed, but not on a purchase: a loan and a customer's advance.
+        # Owed, but to someone who is only a customer: a loan and an advance.
         self.person_money('loan_received', 7000, self.today, self.ali)
         self.person_money('payment_received', 300, self.today, self.ali)
 
