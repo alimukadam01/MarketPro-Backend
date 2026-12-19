@@ -291,7 +291,6 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
             'invoices_raised': figures['count'],
             'payments_made': money['money'],
             'advances_paid': money['advances'],
-            'loans_repaid': money['loans'],
             'filtered': is_filtered(request),
             'period': period_payload(period, start, end),
         }, status=status.HTTP_200_OK)
@@ -299,7 +298,7 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
     def _money_paid(self, request, business, start, end):
         # Unfiltered: money paid in the period, split by what it settled
         # (accounts.money). A Payment Made that has settled no purchase yet is
-        # an advance; one that settled a loan counts under loans. A search or
+        # an advance; loans are shown on the Book of Business. A search or
         # a filter selects invoices, so then the money is what was paid on the
         # matching ones in the period: payments that name them, and person
         # payments the khaata settled onto them (owner, 19 Dec 2026). An
@@ -750,7 +749,7 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
     def _money_received(self, request, business, start, end):
         # Unfiltered: money received in the period, split by what it settled
         # (accounts.money). A Payment Received that has settled no sale yet is
-        # an advance; one that settled a loan counts under loans. A search or
+        # an advance; loans are shown on the Book of Business. A search or
         # a filter selects invoices, so then the money is what was paid on the
         # matching ones in the period: payments that name them, and person
         # payments the khaata settled onto them (owner, 19 Dec 2026). An
@@ -758,10 +757,9 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
         if not is_filtered(request):
             money = sales_money(business.id, start, end).as_dict()
             return {'payments_received': money['money'],
-                    'advances_received': money['advances'],
-                    'loans_recovered': money['loans']}
+                    'advances_received': money['advances']}
         return {'payments_received': round(self._money_received_on_matches(business, start, end)),
-                'advances_received': None, 'loans_recovered': None}
+                'advances_received': None}
 
     def _money_received_on_matches(self, business, start, end):
         matched = self.filter_queryset_without_period(self.get_queryset())

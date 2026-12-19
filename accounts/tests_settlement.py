@@ -245,7 +245,7 @@ class PoolRuleTests(KhaataFixtures, TestCase):
         self.party_txn('supplier_credit_note', 2500, (2026, 2, 1))
         fresh = list(PurchaseInvoice.objects.filter(pk__in=[i.pk for i in invoices])
                      .order_by('date_issued'))
-        with self.assertNumQueries(4):   # openings, invoices + receipts x2, pool rows
+        with self.assertNumQueries(5):   # openings, invoices + receipts x2, pool rows, who has paid
             attach_settlement(fresh)
         self.assertEqual([i.payment_status for i in fresh],
                          ['P', 'P', 'PP', 'PEN', 'PEN'])

@@ -16,7 +16,8 @@ from .khaata.sources import ROLES, role_model, role_on, sources_on
 from .khaata.types import OTHER_SIDE, PERSON, PERSON_PAYMENT, RECEIVABLE, SIDES, TYPES, types_where
 from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, PartyPayment, Transaction
 from .settlement import (
-    LABELS, Settlement, on_account_paid_on_issue_date, settle, settle_person,
+    LABELS, Settlement, on_account_paid_on_issue_date, paid_back_by, settle, settle_both,
+    settle_person,
 )
 
 
@@ -216,7 +217,11 @@ def _party_balance(business_id, kind, party, receipts):
                 .filter(business_id=business_id, customer_id=party.id).value()
                 if kind == 'customer' else 0)
 
-    return round(invoiced - paid - settles + adds - returned + opening_amount)
+    # What a person payment on either side pays back leaves its own side's
+    # credit and the other side's advance by the same amount.
+    paid_back = sum(amount for _, amount in paid_back_by(business_id, party.person_id).values())
+
+    return round(invoiced - paid - settles + adds - returned + opening_amount + paid_back)
 
 
 def customer_balance(customer, business_id):
@@ -252,7 +257,7 @@ def aging_buckets(business_id, customer):
     return settle_person(business_id, customer.SIDE, customer.person_id).aging()
 
 
-def _khaata_sides(business_id):
+def _khaata_sides(business_id, settled=None):
     """
     Every person's settled khaata, split by who owes whom (plan D10).
 
@@ -260,10 +265,11 @@ def _khaata_sides(business_id):
     Payable side runs past zero (a rebate, an advance with a supplier).
     Payables: the mirror. A row names the person, and their role on that side
     when they have one; 'party_kind' is that side's role kind, as before.
-    A few queries per side, however many people.
+    A few queries per side, however many people. `settled` is settle_both's
+    answer, when the caller has it.
     """
     receivable, payable = [], []
-    settled = {side: settle(business_id, side) for side in SIDES}
+    settled = settled or settle_both(business_id)
     person_ids = set().union(*(found.keys() for found in settled.values()))
     # select_related: each row reads the person's role on its side.
     people = (Person.objects.filter(pk__in=person_ids)
@@ -483,13 +489,18 @@ def _walk_key(row):
     return (row['date'], row.get('_order', 2), row['_seq'])
 
 
-def _side_rows(business_id, side, person):
+def _side_rows(business_id, side, person, paid_back=None):
     """
     One side of a person's khaata, unsorted: their opening balances that net
     on it, every document of every source on the side with its own payments
     and returns, and every money row of this side naming the person - person
     payments, notes, refunds, loans and set-offs. Naam is what puts the side
     up; jama what brings it down.
+
+    A person payment that pays back the other side's advance
+    (settlement._pay_back) is here for what it leaves on its own side, and on
+    the other side for what it pays back, marked _back and _back_from.
+    `paid_back` is settlement.paid_back_by, when the caller has it.
 
     Each row carries `role`: the role its document or type belongs to, or
     'person' for openings, person payments, loans and set-offs. Hidden on
@@ -526,6 +537,8 @@ def _side_rows(business_id, side, person):
             WALK_ORDER.get(TYPES[t].kind, 2))
         for t in types_where(side=side)
     }
+    if paid_back is None:
+        paid_back = paid_back_by(business_id, person.id)
     on_account = PartyPayment.objects.filter(
         business_id=business_id, transaction__status='C',
         transaction__type__in=list(descriptions), person_id=person.id,
@@ -533,7 +546,9 @@ def _side_rows(business_id, side, person):
     for payment in on_account:
         txn = payment.transaction
         description, column, order = descriptions[txn.type]
+        _, back = paid_back.get(txn.id, (side, 0))
         rows.append({
+            **({'_back': txn.id} if back else {}),
             'date': txn.date.isoformat(),
             '_seq': payment.created_at.isoformat(),
             '_order': order,
@@ -541,7 +556,23 @@ def _side_rows(business_id, side, person):
             'description': description,
             'reference': txn.set_off_reference or txn.reference,
             'naam': txn.amount if column == 'naam' else 0,
-            'jama': txn.amount if column == 'jama' else 0,
+            'jama': txn.amount - back if column == 'jama' else 0,
+        })
+
+    from_other = {txn_id: back for txn_id, (own, back) in paid_back.items() if own != side}
+    for payment in PartyPayment.objects.filter(
+            transaction_id__in=list(from_other)).select_related('transaction'):
+        txn = payment.transaction
+        rows.append({
+            '_back_from': txn.id,
+            'date': txn.date.isoformat(),
+            '_seq': payment.created_at.isoformat(),
+            '_order': WALK_ORDER['payment'],
+            'role': TYPES[txn.type].owner,
+            'description': LABELS['payment'],
+            'reference': txn.reference,
+            'naam': from_other[txn.id],
+            'jama': 0,
         })
 
     return [row for row in rows if row['date']]
@@ -655,7 +686,7 @@ def _moves(row, key):
 
 
 # Working keys of the walk, never sent.
-WALK_KEYS = ('_seq', '_order', '_invoice', '_for')
+WALK_KEYS = ('_seq', '_order', '_invoice', '_for', '_back', '_back_from')
 
 
 def _finish_ledger(rows, date_from, date_to, sides=None, side=None):
@@ -753,17 +784,18 @@ def person_ledger(business_id, person, side='both', date_from=None, date_to=None
 
     Each side's rows run on that side, and whatever takes it below zero is
     on the other side: a
-    customer who pays 15,000 against 10,000 owed shows the payment as 10,000
-    on Receivable and 5,000 on Payable (the advance), and the next sale uses
-    the advance up there first. So neither side's running balance goes
+    customer who pays 15,000 against 10,000 owed clears the 10,000 on
+    Receivable and leaves 5,000 on Payable (the advance), and the next sale
+    uses the advance up there first. So neither side's running balance goes
     negative, and each closes on what the cards show (root.people
-    .side_balances). It is still one transaction: only the khaata shows it
-    in two parts.
+    .side_balances). With 'both' the payment is one row of 15,000 that moves
+    both balances; a one-side view shows only that side's part.
     """
     rows = _person_side_rows(business_id, person)
     if side in SIDES:
-        rows = [row for row in rows if row.pop('side') == side]
+        rows = _join_parts([row for row in rows if row['side'] == side])
         for row in rows:
+            row.pop('side')
             row.pop('_pair', None)
         return _finish_ledger(rows, date_from, date_to, side=side)
     return _finish_ledger(_merge_pairs(rows), date_from, date_to, sides=list(SIDES))
@@ -777,7 +809,7 @@ def _merge_pairs(rows):
     one-side view keeps its own side's row.
     """
     out, merged = [], {}
-    for row in rows:
+    for row in _join_parts(rows):
         pair = row.pop('_pair', None)
         if pair is None:
             out.append(row)
@@ -792,14 +824,50 @@ def _merge_pairs(rows):
     return out
 
 
+def _join_parts(rows):
+    """
+    One entry, one row (K16, owner 19 Dec 2026). An entry that moves both
+    sides comes from the walk in parts - a payment past what is owed, or one
+    that pays back the other side's advance - and reads as one row of its
+    whole amount: 50,000 paid against 20,000 owed is Debit 50,000, leaving
+    Payable 0 and Receivable 30,000. Its naam and jama are the whole entry's,
+    on its own side. An entry whose parts all land on one side is a plain row
+    there, which is also how a one-side view joins them.
+    """
+    out, joined = [], {}
+    for row in rows:
+        split = row.pop('_split', None)
+        if split is None:
+            out.append(row)
+            continue
+        key, own, text = split
+        part = row['naam'] - row['jama']
+        if key not in joined:
+            joined[key] = (row, own, text, {})
+            out.append(row)
+        parts = joined[key][3]
+        parts.setdefault(row['side'], []).append(part)
+    for row, own, text, parts in joined.values():
+        if sum(map(len, parts.values())) == 1:
+            continue
+        sums = {side: sum(found) for side, found in parts.items() if sum(found)}
+        if len(sums) == 2:
+            whole = sums[own] - sums[OTHER_SIDE[own]]
+            row.update(side=BOTH, parts=sums)
+        else:
+            row['side'], whole = next(iter(sums.items()), (own, 0))
+        row.update(description=text, naam=max(whole, 0), jama=max(-whole, 0))
+    return out
+
+
 def _person_side_rows(business_id, person):
     """
     Every khaata row of the person, put on the side it moves. Walks each
     side in date order with its signed running balance: the part of a row
     that moves the balance on its own side stays there, and the
     part past zero goes to the other side, marked as the advance it makes or
-    uses. A row that does both appears twice, once per side, with the same
-    date and reference.
+    uses. A row that does both appears twice here, once per side, with the same
+    date and reference; the both-sides view shows it as one (_merge_pairs).
 
     An invoice takes all its own payments first (owner's rule, 27 Nov 2026),
     as the settlement does: the part its payments will cover waits on its
@@ -816,10 +884,14 @@ def _person_side_rows(business_id, person):
     # Ties the two halves of each advance applied (one per side), which the
     # both-sides view shows as one row (_merge_pairs).
     pairs = count(1)
+    # And the parts of an entry that moves both sides (_join_parts): the key
+    # they share, the entry's own side and its plain description.
+    splits = count(1)
+    paid_back = paid_back_by(business_id, person.id)
     for own in SIDES:
         other = OTHER_SIDE[own]
         payment_label = type_labels[PERSON_PAYMENT[own]]
-        rows = _side_rows(business_id, own, person)
+        rows = _side_rows(business_id, own, person, paid_back)
         rows.sort(key=_walk_key)
         invoice_dates = {row['_invoice']: row['date']
                          for row in rows if row.get('_invoice')}
@@ -910,6 +982,11 @@ def _person_side_rows(business_id, person):
                     out.append({**_part_row(
                         row, other, -used, f'Advance applied{origin}'), '_pair': pair})
                 return True
+            split = None
+            if '_back' in row:
+                split = (('back', row['_back']), own, description)
+            elif own_part and other_part and past_zero is None:
+                split = (next(splits), own, description)
             for part_side, part in ((own, own_part), (other, other_part)):
                 if not part:
                     continue
@@ -921,10 +998,29 @@ def _person_side_rows(business_id, person):
                         advances.append([source_of(row, past_zero or description), part])
                     else:
                         use_advances(-part)
-                out.append(_part_row(row, part_side, part, text))
+                placed = _part_row(row, part_side, part, text)
+                if split is not None:
+                    placed['_split'] = split
+                out.append(placed)
             return own_part or other_part
 
         for row in rows:
+            if '_back_from' in row:
+                # A payment on the other side that brings this side's advance
+                # back: a part of that payment's row, not a row of its own.
+                own_before, other_before = sides()
+                balance += row['naam']
+                own_after, other_after = sides()
+                returned = round(other_before) - round(other_after)
+                if returned > 0:
+                    use_advances(returned)
+                for part_side, part in ((own, round(own_after) - round(own_before)),
+                                        (other, -returned)):
+                    if part:
+                        out.append({**_part_row(row, part_side, part, row['description']),
+                                    '_split': (('back', row['_back_from']), other,
+                                               row['description'])})
+                continue
             target = row.get('_for')
             if early(row):
                 before = round(sum(held.values()))
@@ -948,7 +1044,7 @@ def _person_side_rows(business_id, person):
                 # Its own payment clears what was waiting for it.
                 wait = -min(row['jama'], waits_for[target])
                 waits_for[target] += wait
-            if not walk(row, change - wait, row['description'], wait=wait):
+            if not walk(row, change - wait, row['description'], wait=wait) and '_back' not in row:
                 out.append({**row, 'side': own, 'naam': 0, 'jama': 0})
 
             # The invoice its advance was kept for: the invoice stands at its
@@ -1122,7 +1218,8 @@ def daily_summary(business_id, day, date_to=None):
     book = day_book(business_id, day, date_to)
     # The receivable and payable totals of receivables() and payables(), from
     # one settlement of every khaata rather than one each.
-    receivable_rows, payable_rows = _khaata_sides(business_id)
+    settled = settle_both(business_id)
+    receivable_rows, payable_rows = _khaata_sides(business_id, settled)
     totals = Transaction.objects.totals_by_type(business_id, day, date_to)
     salary_expenses = Transaction.objects.salary_expense_total(
         business_id, day, date_to)
@@ -1213,6 +1310,17 @@ def daily_summary(business_id, day, date_to=None):
         # out, so not in either total.
         'transfers': book['total_transfers'],
         'credit_extended': round(max(credit_extended - cash_sales, 0)),
+        # Loans made in the period, and what was paid off any loan in it: the
+        # recoveries and repayments naming one, and what the khaata settled
+        # them with (owner, 19 Dec 2026).
+        'loans': {
+            side_name: {
+                'amount': totals.get(loan_type, 0),
+                'paid_back': round(sum(khaata.loans_paid(day, date_to)
+                                       for khaata in settled[TYPES[loan_type].side].values())),
+            }
+            for side_name, loan_type in (('given', 'loan_given'), ('received', 'loan_received'))
+        },
         'total_receivable': sum(row['balance'] for row in receivable_rows),
         'total_payable': sum(row['balance'] for row in payable_rows),
         'pending_cheques': cheques_due,

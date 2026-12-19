@@ -18,7 +18,9 @@ first, always, then everything else oldest-first.
         (after its own payments)               credit notes
       debit notes                              document overpayments
       refunds paid out                         recoveries, repayments, set-offs
-      loans
+      loans                                    the other side's advance, by what
+      advance paid back (see right)              a person payment brings beyond
+                                                 its own dues (_pay_back)
 
 Nothing here is stored. A backdated invoice, a deleted note or a bounced cheque
 simply changes what the next read computes - which is the point: the khaata
@@ -40,6 +42,7 @@ Invariant, asserted by the tests on every fixture:
 
 Kept free of accounts.utils so utils can import this module.
 """
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date as date_cls
@@ -52,7 +55,7 @@ from root.utils import local_date
 from sales.models import ReturnedItem
 
 from .khaata.sources import SOURCES, source_of, sources_on
-from .khaata.types import PERSON_PAYMENT, SIDES, TYPES, types_where
+from .khaata.types import OTHER_SIDE, PERSON_PAYMENT, SIDES, TYPES, types_where
 from .models import OpeningNet, PartyOpeningBalance, PartyPayment, Transaction
 
 
@@ -84,7 +87,14 @@ LABELS = {
     'loan_repayment': 'Loan repaid',
     'set_off': 'Set-off',
     'sales_return': 'Sales return',
+    'payback': 'Advance paid back',
 }
+
+# Same-day order when working out what a payment pays back, the khaata's own
+# (utils.WALK_ORDER): what they stood at, what they took on, payments, then
+# notes and refunds.
+DAY_ORDER = {'opening': 0, 'invoice': 1, 'loan_given': 1, 'loan_received': 1,
+             'credit_note': 3, 'debit_note': 3, 'refund': 3, 'sales_return': 3}
 
 
 def sales_returns(business_id, person_ids=None):
@@ -167,6 +177,11 @@ class Settlement:
     debts: list = field(default_factory=list)
     credits: list = field(default_factory=list)
     matches: list = field(default_factory=list)   # (credit, debt, amount)
+    # {transaction id: amount}: the part of this side's person payments that
+    # paid back the other side's advance (_pay_back).
+    paid_back: dict = field(default_factory=dict)
+    # (date, amount) of the repayments that name a loan, for what they paid off it.
+    loan_repayments: list = field(default_factory=list)
 
     @property
     def balance(self):
@@ -206,7 +221,26 @@ class Settlement:
             for credit, debt, amount in self.matches
             if credit.kind in SETTLING_KINDS
             and credit.id == transaction_id
+        ] + [
+            Entry(kind='payback', id=None, label=LABELS['payback'], date=None,
+                  amount=amount).as_dict() | {'remaining': 0, 'applied': round(amount)}
+            for paid_id, amount in self.paid_back.items()
+            if paid_id == transaction_id
         ]
+
+    def loans_paid(self, date_from=None, date_to=None):
+        """
+        What was paid off this side's loans in the period: by repayments that
+        name one, and by whatever else the khaata settled them with.
+        """
+        def counts(day):
+            return day is not None and (date_from is None or day >= date_from) \
+                and (date_to is None or day <= date_to)
+
+        return round(
+            sum(amount for day, amount in self.loan_repayments if counts(day))
+            + sum(amount for credit, debt, amount in self.matches
+                  if debt.kind in Transaction.LOAN_REPAID_BY and counts(credit.date)), 2)
 
     def loan_status(self, transaction_id):
         """
@@ -291,6 +325,91 @@ def settle(business_id, side, person_ids=None, include_pending=False):
     never offer more. It is for payment pickers (invoice_room) only; anything
     that reports what is owed uses the default.
     """
+    found = _collect(business_id, side, person_ids, include_pending)
+    payers = _payers(business_id, found, include_pending)
+    if payers:
+        _pay_back(found, _collect(business_id, OTHER_SIDE[side], payers, include_pending))
+    for settlement in found.values():
+        _match(settlement)
+    return found
+
+
+def settle_both(business_id, person_ids=None):
+    """{side: {person_id: Settlement}}: both sides, each read once."""
+    found = {side: _collect(business_id, side, person_ids) for side in SIDES}
+    _pay_back(*found.values())
+    for settlements in found.values():
+        for settlement in settlements.values():
+            _match(settlement)
+    return found
+
+
+def _payers(business_id, found, include_pending):
+    """The people in `found` with a person payment on either side."""
+    if not found:
+        return []
+    statuses = ('C', 'PEN') if include_pending else ('C',)
+    rows = PartyPayment.objects.filter(
+        business_id=business_id, transaction__status__in=statuses,
+        transaction__type__in=list(PERSON_PAYMENT.values()))
+    if len(found) <= 100:
+        rows = rows.filter(person_id__in=list(found))
+    return [pk for pk in rows.values_list('person_id', flat=True).distinct() if pk in found]
+
+
+def _pay_back(first, second):
+    """
+    A person payment belongs to the person, so what it brings beyond its own
+    side's dues pays back the advance standing on the other side (owner, 19
+    Dec 2026): a supplier overpaid by 4,000 who hands over 5,000 clears the
+    4,000 and leaves 1,000 as their credit. It stays one Payment Received.
+
+    `first` and `second` are the two sides' unmatched settlements by person.
+    Worked out in date order, like the khaata: a payment pays back only the
+    advance that stood when it was made, and money that came in later never
+    undoes it. The part that pays back leaves the payment's own pool and is a
+    debt on the other side, dated the same day, for the advance to settle.
+    Only person payments do this. Two advances from notes or openings stay as
+    they are, one on each side (K12a).
+    """
+    for person_id in first.keys() & second.keys():
+        sides = (first[person_id], second[person_id])
+        events = [
+            ((entry.date or date_cls.min, DAY_ORDER.get(entry.kind, 2), entry.seq), index, entry, sign)
+            for index, side in enumerate(sides)
+            for entries, sign in ((side.debts, 1), (side.credits, -1))
+            for entry in entries
+        ]
+        events.sort(key=lambda event: event[0])
+        balance = [0.0, 0.0]
+        for _, index, entry, sign in events:
+            other = 1 - index
+            if entry.kind == 'payment':
+                spare = entry.amount - max(balance[index], 0)
+                # Whole rupees, as every transaction is.
+                back = math.floor(min(spare, -balance[other]) + EPSILON)
+                if back > 0:
+                    sides[index].paid_back[entry.id] = back
+                    sides[other].debts.append(Entry(
+                        kind='payback', id=entry.id, label=LABELS['payback'], date=entry.date,
+                        amount=back, reference=entry.reference, seq=entry.seq))
+                    entry.amount = entry.remaining = round(entry.amount - back, 2)
+                    balance[other] += back
+            balance[index] += sign * entry.amount
+
+
+def paid_back_by(business_id, person_id):
+    """{transaction id: (its side, amount paid back)} for one person."""
+    found = {side: _collect(business_id, side, [person_id]) for side in SIDES}
+    _pay_back(*found.values())
+    return {txn_id: (side, amount)
+            for side in SIDES
+            for settlement in found[side].values()
+            for txn_id, amount in settlement.paid_back.items()}
+
+
+def _collect(business_id, side, person_ids=None, include_pending=False):
+    """One side's debts and credits by person, nothing settled yet."""
     result = {}
 
     def get(person_id):
@@ -302,9 +421,6 @@ def settle(business_id, side, person_ids=None, include_pending=False):
     for source in sources_on(side):
         _add_documents(business_id, source, get, person_ids, include_pending)
     _add_money_rows(business_id, side, include_pending, get, person_ids)
-
-    for settlement in result.values():
-        _match(settlement)
     return result
 
 
@@ -437,6 +553,12 @@ def _add_money_rows(business_id, side, include_pending, get, person_ids=None):
         applied = min(paid, loan.amount)
         loan.amount = loan.remaining = round(loan.amount - applied, 2)
         loan.repaid += applied
+        left = applied
+        for entry in sorted(repayments, key=lambda e: e.sort_key):
+            part = min(entry.amount, left)
+            if part > EPSILON:
+                get(key).loan_repayments.append((entry.date, part))
+            left = round(left - part, 2)
         if paid - applied > EPSILON:
             get(key).credits.append(Entry(
                 kind='overpayment', id=loan.id,
@@ -456,8 +578,8 @@ def settle_sides(business_id, person_ids=None):
     both sides of each person with anything on their khaata.
     """
     sides = defaultdict(lambda: {side: None for side in SIDES})
-    for side in SIDES:
-        for person_id, settlement in settle(business_id, side, person_ids).items():
+    for side, found in settle_both(business_id, person_ids).items():
+        for person_id, settlement in found.items():
             sides[person_id][side] = settlement
     return sides
 

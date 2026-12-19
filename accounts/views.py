@@ -19,13 +19,15 @@ from sales.models import PurchaseReceipt, SalesInvoice, SalesReceipt
 from sales.utils import stop_charge_expenses, sync_charge_expenses
 from .filters import TransactionFilter
 from .khaata.sources import role_side
+from .khaata.types import TYPES
 from .loans import with_repayments
-from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, Transaction
+from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, PartyPayment, Transaction
 from .payments import (
-    ADVANCE_REFUND, other_side_advance, record_party_payment, resolve_party,
+    other_side_advance, record_party_payment, resolve_party,
     settleable_items as party_settleable_items,
 )
 from .permissions import HasAccountingAccess
+from .settlement import settle_person
 from .set_offs import (
     SetOffError, delete_set_off, record_set_off, set_off_group, update_set_off,
 )
@@ -636,6 +638,68 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
+    @action(['POST'], detail=False, url_path='delete-preview', url_name='delete-preview')
+    def delete_preview(self, request):
+        """
+        The loans deleting this selection would take, each with the
+        recoveries or repayments that go with it (K6), for the warning shown
+        first (owner, 19 Dec 2026). Worked out as the delete does; changes
+        nothing.
+        """
+        business = get_active_business(request)
+        if not business:
+            return Response(NO_BUSINESS, status=status.HTTP_400_BAD_REQUEST)
+
+        transaction_ids = request.data.get('transaction_ids', [])
+        if not transaction_ids:
+            return Response({'detail': 'Bad Request.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            selected = Transaction.objects.filter(
+                id__in=transaction_ids, business_id=business.id)
+            members = self._with_payment_group(selected, business.id)
+            loans = [txn for txn in members if txn.type in Transaction.LOAN_REPAID_BY]
+            repayments = {}
+            for row in (PartyPayment.objects
+                        .filter(business_id=business.id, loan_id__in=[loan.id for loan in loans])
+                        .select_related('transaction')
+                        .order_by('transaction__date', 'transaction__created_at')):
+                repayments.setdefault(row.loan_id, []).append(row.transaction)
+
+            def row_of(txn):
+                return {'id': txn.id, 'type': txn.type, 'amount': txn.amount,
+                        'date': txn.date.isoformat(), 'reference': txn.reference,
+                        'status': txn.status}
+
+            def on_account(loan):
+                # Paid off it by ordinary payments, which stay when it goes.
+                person_id = getattr(getattr(loan, 'party_payment', None), 'person_id', None)
+                if person_id is None:
+                    return 0
+                khaata = settle_person(business.id, TYPES[loan.type].side, person_id)
+                return round(sum(amount for _, debt, amount in khaata.matches
+                                 if debt.kind == loan.type and debt.id == loan.id))
+
+            with_them = {txn.id for found in repayments.values() for txn in found}
+            loan_ids = {loan.id for loan in loans}
+            return Response({
+                'loans': [{
+                    **row_of(loan),
+                    'person': getattr(getattr(getattr(loan, 'party_payment', None),
+                                              'person', None), 'name', None),
+                    'repayments': [row_of(txn) for txn in repayments.get(loan.id, [])],
+                    'on_account': on_account(loan),
+                } for loan in loans],
+                # The rest of the selection, deleted as before.
+                'others': len({txn.id for txn in members} - loan_ids - with_them),
+            }, status=status.HTTP_200_OK)
+        except Exception as error:
+            print(error)
+            return Response(
+                {'detail': 'Internal Server Error.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
     @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
     def bulk_delete(self, request):
         business = get_active_business(request)
@@ -877,9 +941,6 @@ class AccountingKPIViewSet(GenericViewSet):
             person = Role.objects.select_related('person').get(pk=party_id).person
 
         try:
-            advance_role, advance_room = other_side_advance(business.id, party, person)
-            advance = {'kind': ADVANCE_REFUND[party][0], 'role_id': advance_role,
-                       'room': advance_room}
             # The opening balance is the person's, on the payment's side,
             # whatever roles they hold.
             side = role_side(party)
@@ -906,7 +967,11 @@ class AccountingKPIViewSet(GenericViewSet):
                     'room': room,
                     'as_of_date': row.as_of_date.isoformat() if row else None,
                 },
-                'advance': advance,
+                # All this side still owes, loans and notes included, and the
+                # other side's advance: what the payment settles, and what it
+                # then brings back, for the dialog's preview.
+                'owed': max(round(settle_person(business.id, side, person.id).balance), 0),
+                'advance': {'room': other_side_advance(business.id, party, person)},
                 'has_role': party_id is not None,
             }, status=status.HTTP_200_OK)
         except Exception as error:

@@ -140,7 +140,6 @@ class PeriodSwitchTests(TestCase):
         unfiltered = self.get('/sales-invoices/summary/', period='today')
         self.assertEqual(unfiltered['payments_received'], 1000)
         self.assertEqual(unfiltered['advances_received'], 0)
-        self.assertEqual(unfiltered['loans_recovered'], 0)
         self.assertFalse(unfiltered['filtered'])
 
         searched = self.get('/sales-invoices/summary/', period='today', search='Ali')
@@ -149,7 +148,6 @@ class PeriodSwitchTests(TestCase):
         # 700 names the invoice; the khaata settled 300 onto it.
         self.assertEqual(searched['payments_received'], 1000)
         self.assertIsNone(searched['advances_received'])
-        self.assertIsNone(searched['loans_recovered'])
 
     def test_a_search_counts_only_money_settled_on_the_matches_in_the_period(self):
         # 500 to the older invoice, then 400 of the 900 to the newer one.
@@ -229,7 +227,6 @@ class PeriodSwitchTests(TestCase):
         self.assertEqual(month['invoices_raised'], 1)
         self.assertEqual(month['payments_made'], 2500)
         self.assertEqual(month['advances_paid'], 0)
-        self.assertEqual(month['loans_repaid'], 0)
 
     def test_pending_purchase_payment_is_what_purchase_invoices_are_owed(self):
         for number, total, status in (('P-1', 4000, 'R'), ('P-D', 900, 'D'), ('P-X', 999, 'C')):

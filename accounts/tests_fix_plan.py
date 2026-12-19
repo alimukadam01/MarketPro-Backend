@@ -143,9 +143,12 @@ class DebitAndCreditBySideTests(BookFixture):
     def test_a_customers_advance_on_payable_is_a_credit(self):
         self.sell(10000)
         self.pay(customer=self.ali.id, amount=15000)
+        payable = person_ledger(self.business.id, self.ali.person, side='payable')
+        self.assertEqual([(row['debit'], row['credit']) for row in payable['rows']], [(0, 5000)])
+        # Both sides: the payment is one Credit of its whole amount (K16).
         both = person_ledger(self.business.id, self.ali.person, side='both')
-        advance = [row for row in both['rows'] if row['side'] == 'payable']
-        self.assertEqual([(row['debit'], row['credit']) for row in advance], [(0, 5000)])
+        self.assertEqual([(row['side'], row['debit'], row['credit']) for row in both['rows']],
+                         [('receivable', 10000, 0), ('both', 0, 15000)])
 
     def test_a_suppliers_khaata_puts_the_purchase_in_credit(self):
         invoice = self.purchase('PI-1', 30000, (2026, 3, 1))

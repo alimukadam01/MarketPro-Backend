@@ -12,11 +12,16 @@ engine settles it oldest first, and what it settled decides where it counts:
       a debit note or a refund              -> Sales / Purchase money
     settled a loan                          -> Loans
     not settled against anything yet        -> Advances
+    brought back the other side's advance, or
+      was an advance since brought back     -> Returned
+
+Returned money went out and came back (or the reverse), so it is neither a
+sale nor a purchase and no card shows it (owner, 19 Dec 2026).
 
 Totals in and out never move: for each side,
 
     document payments + person payments + loan money
-        == money + loans + advances
+        == money + loans + advances + returned
 
 The engine runs only for the people with a person payment dated in the
 period, over each one's full history, since an allocation depends on
@@ -57,6 +62,7 @@ class PersonPaymentSplit:
     money: float = 0.0       # settled documents, openings, debit notes, refunds
     loans: float = 0.0       # settled loans
     advances: float = 0.0    # not settled against anything yet
+    returned: float = 0.0    # paid back an advance, or an advance paid back
     # (date, created_at, money) per payment, for the trend charts.
     rows: list = field(default_factory=list)
 
@@ -97,24 +103,27 @@ def split_person_payments(business_id, side, date_from=None, date_to=None):
         return split
 
     for settlement in settle(business_id, side, person_ids).values():
-        used = defaultdict(lambda: [0.0, 0.0])   # credit -> [money, loans]
+        used = defaultdict(lambda: [0.0, 0.0, 0.0])   # credit -> [money, loans, returned]
         for credit, debt, applied in settlement.matches:
             if credit.kind == 'payment':
-                used[id(credit)][1 if debt.kind in LOAN_DEBTS else 0] += applied
+                used[id(credit)][1 if debt.kind in LOAN_DEBTS
+                                 else 2 if debt.kind == 'payback' else 0] += applied
 
         for credit in settlement.credits:
             if credit.kind != 'payment' or not _in_period(credit.date, date_from, date_to):
                 continue
-            money, loans = used[id(credit)]
+            money, loans, returned = used[id(credit)]
             split.money += money
             split.loans += loans
             split.advances += credit.remaining
+            split.returned += returned + settlement.paid_back.get(credit.id, 0)
             created = datetime.fromisoformat(credit.seq) if credit.seq else None
             split.rows.append((credit.date, created, money))
 
     split.money = round(split.money, 2)
     split.loans = round(split.loans, 2)
     split.advances = round(split.advances, 2)
+    split.returned = round(split.returned, 2)
     return split
 
 
@@ -128,6 +137,7 @@ class SideMoney:
     money: float          # document payments + person payments that settled documents
     advances: float       # person payments not settled yet
     loans: float          # loan money by type + person payments that settled loans
+    returned: float       # advances paid back, either way
     split: PersonPaymentSplit
 
     def as_dict(self):
@@ -144,6 +154,7 @@ def side_money(business_id, side, date_from=None, date_to=None):
         money=by_type(business_id, document_payment_types(side), date_from, date_to) + split.money,
         advances=split.advances,
         loans=by_type(business_id, loan_money_types(side), date_from, date_to) + split.loans,
+        returned=split.returned,
         split=split,
     )
 

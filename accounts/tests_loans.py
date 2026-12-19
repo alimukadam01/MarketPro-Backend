@@ -411,6 +411,50 @@ class LoanRuleTests(LoanFixture):
         self.assertFalse(Transaction.objects.filter(type__in=['loan_given', 'loan_recovered']).exists())
 
     # K7
+    def test_the_delete_preview_names_the_loans_and_what_goes_with_them(self):
+        given = self.loan('loan_given', 50000, self.rafiq)
+        first = self.loan('loan_recovered', 10000, self.rafiq, day=(2026, 2, 1), loan=given)
+        second = self.loan('loan_recovered', 5000, self.rafiq, day=(2026, 3, 1), loan=given)
+        alone = self.loan('loan_received', 7000, self.rafiq)
+        note = self.party_txn('payment_made', 900, (2026, 3, 2))
+        self.loan('payment_received', 2000, self.rafiq, day=(2026, 3, 5))   # on account
+
+        body = self.client.post('/transactions/delete-preview/', {
+            'transaction_ids': [given.id, first.id, alone.id, note.id]}, format='json').json()
+        found = {loan['id']: loan for loan in body['loans']}
+        self.assertEqual(set(found), {given.id, alone.id})
+        self.assertEqual((found[given.id]['person'], found[given.id]['amount']), ('Rafiq Ahmed', 50000))
+        self.assertEqual([(row['id'], row['type'], row['amount']) for row in found[given.id]['repayments']],
+                         [(first.id, 'loan_recovered', 10000), (second.id, 'loan_recovered', 5000)])
+        self.assertEqual(found[alone.id]['repayments'], [])
+        # What ordinary payments paid off it; those stay.
+        self.assertEqual((found[given.id]['on_account'], found[alone.id]['on_account']), (2000, 0))
+        self.assertEqual(body['others'], 1)
+        self.assertEqual(Transaction.objects.count(), 6)
+
+    def test_a_recovery_alone_previews_no_loan(self):
+        given = self.loan('loan_given', 50000, self.rafiq)
+        recovery = self.loan('loan_recovered', 10000, self.rafiq, day=(2026, 2, 1), loan=given)
+        body = self.client.post('/transactions/delete-preview/', {
+            'transaction_ids': [recovery.id]}, format='json').json()
+        self.assertEqual(body, {'loans': [], 'others': 1})
+
+    def test_the_book_shows_loans_and_what_was_paid_back(self):
+        given = self.loan('loan_given', 50000, self.rafiq, day=(2026, 4, 1))
+        self.loan('loan_recovered', 10000, self.rafiq, day=(2026, 4, 2), loan=given)
+        # On account: the khaata settles 15,000 of the loan with it.
+        self.loan('payment_received', 15000, self.rafiq, day=(2026, 4, 3))
+        self.loan('loan_received', 20000, self.jotun.person, day=(2026, 4, 4))
+        # 26,000 against 20,000 borrowed: the 6,000 over paid off no loan.
+        self.loan('payment_made', 26000, self.jotun.person, day=(2026, 5, 1))
+
+        april = daily_summary(self.business.id, datetime.date(2026, 4, 1), datetime.date(2026, 4, 30))
+        self.assertEqual(april['loans'], {'given': {'amount': 50000, 'paid_back': 25000},
+                                          'received': {'amount': 20000, 'paid_back': 0}})
+        may = daily_summary(self.business.id, datetime.date(2026, 5, 1), datetime.date(2026, 5, 31))
+        self.assertEqual(may['loans'], {'given': {'amount': 0, 'paid_back': 0},
+                                        'received': {'amount': 0, 'paid_back': 20000}})
+
     def test_changing_a_loans_person_moves_its_recoveries(self):
         loan = self.given(10000)
         self.recover(3000, loan)

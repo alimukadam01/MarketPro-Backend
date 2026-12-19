@@ -33,8 +33,8 @@ class MoneySplitTests(PersonSidesFixture):
 
         body = self.client.get('/purchase-invoices/summary/', {
             'period': 'custom', 'date_from': '2026-12-01', 'date_to': '2026-12-31'}).json()
-        self.assertEqual((body['payments_made'], body['advances_paid'], body['loans_repaid']),
-                         (60000, 20000, 0))
+        self.assertEqual((body['payments_made'], body['advances_paid']), (60000, 20000))
+        self.assertNotIn('loans_repaid', body)   # on the Book of Business now
 
     def test_money_that_settled_a_loan_counts_under_loans(self):
         self.loan('loan_received', 100000, self.jotun.person, day=(2026, 1, 15))

@@ -18,15 +18,15 @@ first anyway.
 
 The sides are the person's (register #25): Payable is everything the
 business owes them, which can include a customer's advance, and Receivable
-everything they owe, which can include money a supplier holds. So before
-going on account, the payment first pays back that other khaata's advance,
-as a refund on it: 'You pay' refunds a customer's advance, '<name> pays you'
-collects what a supplier holds. A person payment belongs to the person, so
-someone without the role for the payment's own side can still pay or be paid
-on account (khaata engine plan, R3).
+everything they owe, which can include money a supplier holds. The on-account
+part clears this side's dues first, and what it brings beyond them pays back
+that other side's advance (accounts/settlement.py, _pay_back). It stays one
+Payment Received or Payment Made: no refund is written (owner, 19 Dec 2026).
+A person payment belongs to the person, so someone without the role for the
+payment's own side can still pay or be paid on account (khaata engine plan, R3).
 
-So one payment becomes one transaction per ticked invoice, at most one refund
-of the other side's advance, and at most one on-account transaction. They are written together or not at all, named
+So one payment becomes one transaction per ticked invoice and at most one
+on-account transaction. They are written together or not at all, named
 payments first - each is checked against its invoice's room, which the
 on-account part would otherwise shrink - and they share a payment_group so the
 rest of the system can treat them as the single payment they are.
@@ -42,7 +42,7 @@ from sales.models import PurchaseInvoice, SalesInvoice
 from sales.utils import invoice_room, live_receipt_total
 
 from .khaata.sources import role_side
-from .khaata.types import PERSON_PAYMENT
+from .khaata.types import OTHER_SIDE, PERSON_PAYMENT
 from .models import Transaction
 from .settlement import LABELS, attach_settlement, settle_person
 from .utils import (
@@ -71,38 +71,25 @@ ITEM_TYPES = {
 # invoices.
 INVOICE_FIELDS = {'customer': 'sales_invoice', 'supplier': 'purchase_invoice'}
 
-# The other khaata's advance a payment pays back first, and the refund that
-# does it: paying a person ('supplier' side) refunds their customer advance;
-# being paid ('customer' side) collects what their supplier role holds.
-ADVANCE = 'advance'
-ADVANCE_REFUND = {
-    'customer': ('supplier', 'purchase_return_refund'),
-    'supplier': ('customer', 'sales_return_refund'),
-}
-
 
 def other_side_advance(business_id, party, person):
     """
-    (role_id, room): the person's role on the other side and how far that
-    side runs past zero - the advance this payment can pay back - less any
-    refund of it already waiting in a pending cheque. (None, 0) when there is
-    none. The refund is written for the role (it owns the refund type), so a
-    person without one has nothing to pay back this way.
+    How much of the other side's advance this payment can bring back: how far
+    that side runs past zero, less any refund of it already waiting in a
+    pending cheque. The khaata does it on its own, with whatever the payment
+    leaves after this side's dues (settlement._pay_back, owner 19 Dec 2026);
+    this is for the dialog's preview.
     """
-    from root.people import role_of
-
-    other_kind, _ = ADVANCE_REFUND[party]
-    role = role_of(person, other_kind) if person is not None else None
-    if role is None:
-        return None, 0
-    other_side = role.SIDE
+    if person is None:
+        return 0
+    other_side = OTHER_SIDE[role_side(party)]
     advance = max(-round(settle_person(business_id, other_side, person.id).balance), 0)
     if advance:
         _, pending = party_effect_totals(
             business_id, {'person_id': person.id}, other_side,
             statuses=('PEN',), money_only=True)
         advance = max(advance - round(pending), 0)
-    return role.id, advance
+    return advance
 
 
 def _invoice_queryset(business_id, party, party_id):
@@ -275,10 +262,9 @@ def record_party_payment(business_id, user_id, party, party_id, amount,
 
     `item_ids` is the list of {kind, id} the user ticked, possibly empty.
     `party_id` may be None when the person has no role on this side; then
-    nothing can be ticked, and the money pays back the other side's advance
-    and goes on account as a person payment. Returns the created
-    transactions, named ones in allocation order, then the refund of the
-    other side's advance, the on-account one last.
+    nothing can be ticked, and all the money goes on account as a person
+    payment. Returns the created transactions, named ones in allocation
+    order, the on-account one last.
     """
     from .serializers import TransactionCreateSerializer
 
@@ -303,11 +289,6 @@ def record_party_payment(business_id, user_id, party, party_id, amount,
     # and the on-account part, once written, would reach the oldest invoices
     # and shrink that room.
     parts = [(item['kind'], item['id'], applied) for item, applied in applied_rows]
-    advance_role, advance_room = other_side_advance(business_id, party, person)
-    refund = min(left, advance_room)
-    if refund > 0:
-        parts.append((ADVANCE, advance_role, refund))
-        left -= refund
     if left > 0:
         parts.append((ON_ACCOUNT, person.id, left))
 
@@ -326,10 +307,6 @@ def record_party_payment(business_id, user_id, party, party_id, amount,
                 payload['type'] = Transaction.LOAN_REPAID_BY[LOAN_TYPE[party]]
                 payload['person'] = person.id
                 payload['loan'] = target_id
-            elif kind == ADVANCE:
-                other_kind, refund_type = ADVANCE_REFUND[party]
-                payload['type'] = refund_type
-                payload[other_kind] = target_id
             elif kind == ON_ACCOUNT:
                 # A person payment names the person (plan R3).
                 payload['type'] = types[kind]
