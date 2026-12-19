@@ -23,7 +23,7 @@ from root.utils import get_active_business
 from inventory.models import InventoryItem
 from accounts.models import PartyPayment, Transaction
 from accounts.money import (
-    money_trend_rows, person_payments_onto, purchase_money, sales_money, unpaid_on_documents,
+    money_trend_rows, owed_to_suppliers, person_payments_onto, purchase_money, sales_money,
 )
 from accounts.khaata.types import RECEIVABLE
 from accounts.settlement import attach_settlement
@@ -658,9 +658,9 @@ class PurchasesKPIViewSet(GenericViewSet):
                     'detail': 'No active business exists. Please contact admin.'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            # Purchase invoices only (owner, 19 Dec 2026): no loans, opening
-            # balances or customers' advances, which the Ledgers Payable has.
-            total_payment = round(unpaid_on_documents(business.id, 'purchase_invoice'))
+            # What suppliers are owed, without loans (owner, 20 Dec 2026). The
+            # Ledgers Payable also has loans and customers' advances.
+            total_payment = round(owed_to_suppliers(business.id))
             return Response({
                 "total_payment": total_payment
             }, status=status.HTTP_200_OK)

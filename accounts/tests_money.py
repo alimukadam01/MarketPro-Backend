@@ -10,7 +10,8 @@ The money KPIs split by what the money settled (khaata engine plan, R8).
 import datetime
 
 from accounts.models import Transaction
-from accounts.money import money_trend_rows, purchase_money, sales_money
+from accounts.money import money_trend_rows, owed_to_suppliers, purchase_money, sales_money
+from root.models import Supplier
 
 from .tests_person_sides import PersonSidesFixture
 
@@ -91,3 +92,43 @@ class MoneySplitTests(PersonSidesFixture):
         self.party_txn('payment_received', 3000, (2026, 4, 1), party=self.ali, status='PEN')
         money = sales_money(self.business.id)
         self.assertEqual((money.money, money.advances, money.loans), (0, 0, 0))
+
+
+class OwedToSuppliersTests(PersonSidesFixture):
+    """The Pending Purchase Payment card: what suppliers are owed, no loans."""
+
+    def owed(self):
+        body = self.client.get('/purchases-kpis/total-pending-payment/').json()
+        self.assertEqual(body['total_payment'], round(owed_to_suppliers(self.business.id)))
+        return body['total_payment']
+
+    def test_invoices_and_the_opening_count_and_payments_take_them_down(self):
+        self.opening(self.jotun.person, 'payable', 40000)
+        self.purchase('INV-1', 10000, (2026, 2, 1))
+        self.purchase('INV-D', 900, (2026, 2, 1), status='D')
+        self.assertEqual(self.owed(), 50000)
+        self.party_txn('payment_made', 45000, (2026, 3, 1))
+        self.assertEqual(self.owed(), 5000)
+        # Paid ahead: nothing is owed, and it is never below zero.
+        self.party_txn('payment_made', 9000, (2026, 3, 2))
+        self.assertEqual(self.owed(), 0)
+
+    def test_a_debit_note_counts(self):
+        self.party_txn('supplier_debit_note', 700, (2026, 2, 1))
+        self.assertEqual(self.owed(), 700)
+
+    def test_a_suppliers_loan_stays_out(self):
+        self.purchase('INV-1', 10000, (2026, 2, 1))
+        self.loan('loan_received', 100000, self.jotun.person, day=(2026, 2, 2))
+        self.assertEqual(self.owed(), 10000)
+
+    def test_only_people_with_a_supplier_role_count(self):
+        self.opening(self.rafiq, 'payable', 700)
+        self.opening(self.ali.person, 'payable', 5000)
+        self.assertEqual(self.owed(), 0)
+        # The role brings the opening in, and turning it off keeps it in:
+        # the money is still owed.
+        role = Supplier.objects.create(business=self.business, person=self.rafiq)
+        self.assertEqual(self.owed(), 700)
+        Supplier.objects.filter(pk=role.pk).update(is_active=False)
+        self.assertEqual(self.owed(), 700)

@@ -34,6 +34,8 @@ from datetime import datetime
 
 from django.db.models import Q, Sum
 
+from root.models import Supplier
+
 from .khaata.sources import source_named, sources_on
 from .khaata.types import PAYABLE, PERSON_PAYMENT, RECEIVABLE, TYPES
 from .models import PartyPayment, Transaction
@@ -197,19 +199,21 @@ def person_payments_onto(business_id, source_name, document_ids, date_from=None,
         and debt.kind == 'invoice' and debt.source == source_name and debt.id in wanted), 2)
 
 
-def unpaid_on_documents(business_id, source_name):
+def owed_to_suppliers(business_id):
     """
-    What is still unpaid, as of today, on every document of this source:
-    after its own payments and what the khaata settled onto it. Drafts and
-    cancelled documents are not debts, so they are not in it, and neither is
-    anything else on the khaata (openings, loans, notes, advances).
+    What is still payable, as of today, to the people with a supplier role
+    (active or not), after everything the khaata settled: purchase invoices,
+    the opening balance, notes and refunds. Loans stay out, whoever lent them,
+    and so does anyone without the role, a customer's advance included
+    (owner, 20 Dec 2026). Drafts and cancelled invoices are not debts.
     """
-    source = source_named(source_name)
+    suppliers = list(Supplier.objects.filter(business_id=business_id)
+                     .values_list('person_id', flat=True))
     return round(sum(
         debt.remaining
-        for settlement in settle(business_id, source.side).values()
+        for settlement in settle(business_id, PAYABLE, suppliers).values()
         for debt in settlement.debts
-        if debt.kind == 'invoice' and debt.source == source_name), 2)
+        if debt.kind not in LOAN_DEBTS), 2)
 
 
 def money_trend_rows(business_id, side, date_from=None, date_to=None, moment=False):
