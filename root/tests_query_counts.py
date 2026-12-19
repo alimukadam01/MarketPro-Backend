@@ -121,7 +121,7 @@ class QueryCountTests(TestCase):
             '/money-accounts/',
             '/accounting-kpis/cash-in-hand/',
             '/accounting-kpis/day-book/?date=2026-05-10',
-            '/accounting-kpis/opening-balances/?party=customer',
+            '/accounting-kpis/opening-balances/?side=receivable',
             '/accounting-kpis/daily-summary/?date=2026-05-10',
         )
 
@@ -143,8 +143,8 @@ class QueryCountTests(TestCase):
         txn(cash, 'transfer', 300, 3, to=bank)            # out of cash, into bank
         txn(cash, 'cash_adjustment', -40, 4)              # signed
         txn(cash, 'cash_adjustment', 15, 6)
-        txn(cash, 'customer_receipt', 999, 5, status='PEN')   # not cleared
-        txn(bank, 'supplier_payment', 20, 5)
+        txn(cash, 'payment_received', 999, 5, status='PEN')   # not cleared
+        txn(bank, 'payment_made', 20, 5)
 
         self.assertEqual(cash.balance(), 1000 + 700 - 200 - 300 - 40 + 15)
         self.assertEqual(bank.balance(), 50 + 300 - 20)

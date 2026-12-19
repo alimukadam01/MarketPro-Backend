@@ -2,6 +2,7 @@ import json
 
 from django.db import transaction as db_transaction
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework import serializers
 
 from core.serializers import SimpleUserSerializer
@@ -14,16 +15,38 @@ from sales.models import (
     PurchaseInvoice, PurchaseReceipt, SalesInvoice, SalesReceipt
 )
 from sales.utils import apply_money_details, invoice_room, payment_date_error
+from .khaata.sources import role_on
+from .khaata.types import TYPES
+from .loans import (
+    LOAN_TYPES, ON_ACCOUNT as LOAN_ON_ACCOUNT, REPAYMENT_LABEL, REPAYMENT_TYPES,
+    loan_edit_error, move_repayments, repaid_on, repayment_error,
+)
 from .models import (
     MoneyAccount, PartyOpeningBalance, PartyPayment, Transaction
 )
 # payments.py imports TransactionCreateSerializer lazily, inside the function
 # that needs it, so this direction is safe.
-from .payments import INVOICE, LOAN, allocate, other_side_advance, settleable_items
+from .payments import INVOICE, LOAN, allocate, settleable_items
 from .settlement import settlement_for_transaction
 
 # Pool credit: the types whose `settles` list means something.
-SETTLING_TYPES = Transaction.party_types(effect='settles')
+SETTLING_TYPES = Transaction.khaata_types(effect='settles')
+
+
+def role_label(txn_type, person):
+    """
+    The role foreign keys a person-named PartyPayment carries. A person
+    payment keeps the person's role on its side, when they have one, so a
+    Role column can show it later (plan, schema); the khaata reads only the
+    person. Loans and set-offs name only the person.
+    """
+    from root.people import role_of
+
+    label = {'customer': None, 'supplier': None}
+    if txn_type in Transaction.PERSON_PAYMENT_TYPES:
+        for kind in role_on(TYPES[txn_type].side):
+            label[kind] = role_of(person, kind)
+    return label
 
 
 # ── MoneyAccount ──────────────────────────────────────────────────────────────
@@ -145,7 +168,30 @@ class SimplePartyPaymentSerializer(serializers.ModelSerializer):
         return {'id': person.id, 'name': person.name} if person else None
 
 
-class SimpleTransactionSerializer(serializers.ModelSerializer):
+class LoanRepaidMixin(serializers.Serializer):
+    """
+    `loan_repaid` on a loan: what the recoveries / repayments naming it have
+    taken, pending cheques included (accounts/loans.py). The screens use it
+    for a loan's room (K3) and to lock a repaid loan's type (K8b). None on
+    every other type, so only loan rows cost a query.
+    """
+    loan_repaid = serializers.SerializerMethodField()
+    # Who a loan is with, so a recovery can be picked by its loan alone.
+    loan_person = serializers.SerializerMethodField()
+
+    def get_loan_repaid(self, transaction):
+        if transaction.type not in LOAN_TYPES:
+            return None
+        return repaid_on(transaction)
+
+    def get_loan_person(self, transaction):
+        if transaction.type not in LOAN_TYPES:
+            return None
+        person = getattr(getattr(transaction, 'party_payment', None), 'person', None)
+        return {'id': person.id, 'name': person.name} if person else None
+
+
+class SimpleTransactionSerializer(LoanRepaidMixin, serializers.ModelSerializer):
 
     account_name = serializers.CharField(source='account.name', read_only=True)
     direction = serializers.CharField(read_only=True)
@@ -157,11 +203,11 @@ class SimpleTransactionSerializer(serializers.ModelSerializer):
             'id', 'type', 'amount', 'date', 'account', 'account_name',
             'payment_method', 'status', 'reference', 'direction',
             'is_source_linked', 'cheque_number', 'cheque_due_date',
-            'payment_group', 'created_at',
+            'payment_group', 'created_at', 'loan_repaid', 'loan_person',
         ]
 
 
-class TransactionSerializer(serializers.ModelSerializer):
+class TransactionSerializer(LoanRepaidMixin, serializers.ModelSerializer):
 
     account = SimpleMoneyAccountSerializer(read_only=True)
     transfer_account = SimpleMoneyAccountSerializer(read_only=True)
@@ -174,8 +220,8 @@ class TransactionSerializer(serializers.ModelSerializer):
 
     def get_settles(self, transaction):
         """
-        What this note or on-account payment settled on the party's khaata,
-        oldest first. Computed on read (accounts/settlement.py), so it changes
+        What this note or person payment settled on its side of the
+        person's khaata, oldest first. Computed on read (accounts/settlement.py), so it changes
         when the khaata does - a backdated invoice, a deleted note.
         Empty for anything that is not pool credit.
         """
@@ -227,6 +273,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             'payment_group', 'created_by', 'party_payment', 'direction',
             'is_source_linked', 'sales_receipt', 'purchase_receipt',
             'expense', 'source', 'settles', 'created_at', 'updated_at',
+            'loan_repaid', 'loan_person',
         ]
 
 
@@ -426,42 +473,81 @@ class BaseTransactionWriteSerializer(serializers.ModelSerializer):
                 'customer': 'Name either a customer or a supplier, not both.'
             })
 
-        self._validate_loan(attrs, txn_type)
+        self._validate_person(attrs, txn_type)
 
-        # On-account money must name its party. It used to be optional, and
-        # the create screen listed only parties with an opening balance, so a
-        # supplier payment to anyone else was saved with no supplier at all:
-        # it lowered no khaata and the update screen had nothing to show.
+        # Money on a khaata must name who it is for. It used to be optional,
+        # and the create screen listed only parties with an opening balance,
+        # so a payment to anyone else was saved with no party at all: it
+        # lowered no khaata and the update screen had nothing to show.
+        existing = getattr(self.instance, 'party_payment', None) \
+            if self.instance is not None else None
         party_kind = self.ON_ACCOUNT_PARTY.get(txn_type)
         if party_kind and not attrs.get(party_kind):
-            existing = getattr(self.instance, 'party_payment', None) \
-                if self.instance is not None else None
             if not getattr(existing, f'{party_kind}_id', None):
                 raise serializers.ValidationError({
                     party_kind: f'Select the {party_kind} this money is for.'
                 })
+        if txn_type in Transaction.PERSON_PAYMENT_TYPES and not attrs.get('person'):
+            if not getattr(existing, 'person_id', None):
+                raise serializers.ValidationError({
+                    'person': 'Select the person this money is for.'
+                })
 
+        self._validate_loan_rules(attrs, txn_type, amount)
         return attrs
 
-    def _validate_loan(self, attrs, txn_type):
+    def _validate_loan_rules(self, attrs, txn_type, amount):
         """
-        A loan names a person, not a customer or supplier. A repayment may
-        name the loan it repays: a loan of the matching kind, of that person.
+        A loan and what repays it (accounts/loans.py, K3-K5, K8b): a
+        repayment fits its loan's room and dates; a loan already repaid keeps
+        its type, and can't drop below or move past its repayments.
+        """
+        if txn_type in REPAYMENT_TYPES and attrs.get('loan') is not None:
+            day = attrs.get('date') or getattr(self.instance, 'date', None) \
+                or timezone.localdate()
+            error = repayment_error(
+                txn_type, attrs['loan'], amount, day,
+                exclude_id=getattr(self.instance, 'id', None))
+            if error:
+                raise serializers.ValidationError(error)
+        if self.instance is not None and self.instance.type in LOAN_TYPES:
+            error = loan_edit_error(
+                self.instance, attrs.get('type'), attrs.get('amount'), attrs.get('date'))
+            if error:
+                raise serializers.ValidationError(error)
+
+    def _validate_person(self, attrs, txn_type):
+        """
+        A person payment or a loan names a person, not a customer or supplier
+        (plan R3, register #28). A recovery or repayment names the loan it
+        pays back (K2) and takes its person from the loan: the person is
+        chosen when the loan is given or received, so a recovery is entered
+        against the loan, not against a person.
         """
         person = attrs.get('person')
         loan = attrs.get('loan')
-        if txn_type not in Transaction.LOAN_TYPES:
+        if txn_type not in Transaction.PERSON_TYPES:
             if person or loan:
                 raise serializers.ValidationError({
-                    'person': 'Only a loan names a person here; this type names '
-                              'a customer or supplier.'
+                    'person': 'This type names a customer or supplier, not a person.'
                 })
             return
         if attrs.get('customer') or attrs.get('supplier'):
             raise serializers.ValidationError({
-                'person': 'A loan names the person, not a customer or supplier.'
+                'person': 'This type names the person, not a customer or supplier.'
             })
+        if txn_type in REPAYMENT_TYPES and 'loan' not in attrs and self.instance is not None:
+            # An edit that leaves the loan alone keeps the one on file.
+            existing = getattr(self.instance, 'party_payment', None)
+            loan = attrs['loan'] = getattr(existing, 'loan', None)
         if loan is None:
+            if txn_type in REPAYMENT_TYPES:
+                # K2: a recovery or repayment names the loan it pays back.
+                raise serializers.ValidationError({
+                    'loan': f'Select the loan this {REPAYMENT_LABEL[txn_type]} '
+                            f'is for. Money that is not for a loan is a '
+                            f'{LOAN_ON_ACCOUNT[txn_type]}.'
+                })
             return
         if txn_type not in Transaction.LOAN_REPAID_BY.values():
             raise serializers.ValidationError({
@@ -471,22 +557,26 @@ class BaseTransactionWriteSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 'loan': 'That loan is not repaid by this type.'
             })
-        if person is None:
-            existing = getattr(self.instance, 'party_payment', None) \
-                if self.instance is not None else None
-            person = getattr(existing, 'person', None)
-        loan_person = getattr(getattr(loan, 'party_payment', None), 'person_id', None)
-        if person is None or loan_person != person.id:
+        loan_person = getattr(getattr(loan, 'party_payment', None), 'person', None)
+        if loan_person is None:
+            # An old loan saved before a loan named its person (register R16).
+            raise serializers.ValidationError({
+                'loan': 'That loan has no person. Open the loan and select '
+                        'its person first.'
+            })
+        if person is not None and person.id != loan_person.id:
             raise serializers.ValidationError({
                 'loan': 'That loan is not with this person.'
             })
+        attrs['person'] = loan_person
 
-    # Which party each on-account money type names. Notes are checked in
-    # _validate_note; loans name a person (_validate_loan).
+    # Which role each role-owned money type names (the refunds). Notes are
+    # checked in _validate_note; person payments and loans name a person
+    # (_validate_person).
     ON_ACCOUNT_PARTY = {
-        t: Transaction.PARTY_EFFECTS[t][0]
-        for t in Transaction.party_types(money_only=True)
-        if t not in Transaction.PERSON_TYPES
+        t: TYPES[t].owner
+        for t in Transaction.khaata_types(money_only=True)
+        if t in Transaction.ROLE_TYPES
     }
 
 
@@ -562,19 +652,19 @@ class TransactionCreateSerializer(BaseTransactionWriteSerializer):
         # A sale or purchase payment settles an invoice, so it must name one.
         # Without this the screen can manufacture revenue that no customer is
         # ever credited for: daily_summary counts it, party_ledger does not.
-        # On-account money belongs to customer_receipt / supplier_payment.
+        # On-account money is a person payment (Payment Received / Made).
         if txn_type == 'sale_payment' and not attrs.get('sales_invoice'):
             raise serializers.ValidationError({
                 'sales_invoice':
                     'A sale payment settles an invoice, so it must name one. '
-                    'For money on account, use Customer Payment.'
+                    'For money on account, use Payment Received.'
             })
 
         if txn_type == 'purchase_payment' and not attrs.get('purchase_invoice'):
             raise serializers.ValidationError({
                 'purchase_invoice':
                     'A purchase payment settles an invoice, so it must name '
-                    'one. For money on account, use Supplier Payment.'
+                    'one. For money on account, use Payment Made.'
             })
 
         if txn_type == 'expense' and not (attrs.get('expense_name') or '').strip():
@@ -727,7 +817,7 @@ class TransactionCreateSerializer(BaseTransactionWriteSerializer):
             **data
         )
 
-        # Only PARTY_TYPES get a PartyPayment. sale_payment and
+        # Only KHAATA_TYPES get a PartyPayment. sale_payment and
         # purchase_payment must NEVER be added to that list: customer_balance
         # sums invoice receipts and on-account payments independently, so a row
         # in both would credit the party twice for the same money.
@@ -735,9 +825,9 @@ class TransactionCreateSerializer(BaseTransactionWriteSerializer):
             if person:
                 PartyPayment.objects.create(
                     business_id=business_id, person=person, loan=loan,
-                    transaction=instance,
+                    transaction=instance, **role_label(instance.type, person),
                 )
-        elif (customer or supplier) and instance.type in Transaction.PARTY_TYPES:
+        elif (customer or supplier) and instance.type in Transaction.KHAATA_TYPES:
             PartyPayment.objects.create(
                 business_id=business_id,
                 customer=customer,
@@ -772,6 +862,8 @@ class TransactionUpdateSerializer(BaseTransactionWriteSerializer):
             })
         return super().validate(attrs)
 
+    # Atomic: a loan's repayments move with it (K7) in the same write.
+    @db_transaction.atomic
     def update(self, instance, validated_data):
         customer = validated_data.pop('customer', None)
         supplier = validated_data.pop('supplier', None)
@@ -782,21 +874,26 @@ class TransactionUpdateSerializer(BaseTransactionWriteSerializer):
             setattr(instance, attr, value)
         instance.save()
 
-        if instance.type not in Transaction.PARTY_TYPES:
+        if instance.type not in Transaction.KHAATA_TYPES:
             # Changing to a type that names no party used to leave the old
             # PartyPayment behind, because the branch below only ever ran when
             # a party was supplied - there was no way to clear one.
             PartyPayment.objects.filter(transaction=instance).delete()
         elif instance.type in Transaction.PERSON_TYPES:
+            existing = getattr(instance, 'party_payment', None)
+            person = person or getattr(existing, 'person', None)
             if person:
                 PartyPayment.objects.update_or_create(
                     transaction=instance,
                     defaults={
                         'business_id': instance.business_id,
                         'person': person, 'loan': loan,
-                        'customer': None, 'supplier': None,
+                        **role_label(instance.type, person),
                     },
                 )
+                if instance.type in LOAN_TYPES:
+                    # K7: a loan's repayments follow it to its new person.
+                    move_repayments(instance, person)
         elif customer or supplier:
             PartyPayment.objects.update_or_create(
                 transaction=instance,
@@ -814,9 +911,9 @@ class TransactionUpdateSerializer(BaseTransactionWriteSerializer):
 
 class PartyOpeningBalanceSerializer(serializers.ModelSerializer):
     """
-    One side of a person's opening balance. `kind`, the khaata it counts on,
-    is worked out when it is first saved (PartyOpeningBalance.opening_kind)
-    and then kept.
+    One side of a person's opening balance. `pool_side`, the side whose debts
+    it nets against, is worked out when it is first saved
+    (PartyOpeningBalance.opening_pool_side) and then kept.
     """
 
     business = serializers.PrimaryKeyRelatedField(read_only=True)
@@ -826,10 +923,10 @@ class PartyOpeningBalanceSerializer(serializers.ModelSerializer):
     class Meta:
         model = PartyOpeningBalance
         fields = [
-            'id', 'business', 'person', 'side', 'kind',
+            'id', 'business', 'person', 'side', 'pool_side',
             'amount', 'as_of_date', 'created_at',
         ]
-        read_only_fields = ['kind']
+        read_only_fields = ['pool_side']
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -849,7 +946,7 @@ class PartyOpeningBalanceSerializer(serializers.ModelSerializer):
         return attrs
 
     def create(self, validated_data):
-        validated_data['kind'] = PartyOpeningBalance.opening_kind(
+        validated_data['pool_side'] = PartyOpeningBalance.opening_pool_side(
             validated_data['person'], validated_data['side'])
         return PartyOpeningBalance.objects.create(
             business_id=self.context['business_id'],
@@ -859,7 +956,7 @@ class PartyOpeningBalanceSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         if ('person' in validated_data and validated_data['person'] != instance.person) or (
                 'side' in validated_data and validated_data['side'] != instance.side):
-            validated_data['kind'] = PartyOpeningBalance.opening_kind(
+            validated_data['pool_side'] = PartyOpeningBalance.opening_pool_side(
                 validated_data.get('person', instance.person),
                 validated_data.get('side', instance.side))
         for attr, value in validated_data.items():
@@ -1014,16 +1111,12 @@ class RecordPartyPaymentSerializer(serializers.Serializer):
             party_id = role.id if role else None
         business_id = self.context['business_id']
 
-        if party_id is None:
-            if attrs['items']:
-                raise serializers.ValidationError({
-                    'items': f'{person.name} has no {party} role, so there is nothing to tick.'
-                })
-            _, room = other_side_advance(business_id, party, person)
-            if attrs['amount'] > room:
-                raise serializers.ValidationError({'amount': (
-                    f'Only {room:,} can be paid here, the advance on the other side. '
-                    f'Add the {party} role to record more.')})
+        if party_id is None and attrs['items']:
+            # Without the role there are no documents to tick; the money still
+            # goes on account as a person payment (plan R3).
+            raise serializers.ValidationError({
+                'items': f'{person.name} has no {party} role, so there is nothing to tick.'
+            })
 
         available = ({
             (item['kind'], item['id']): item

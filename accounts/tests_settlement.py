@@ -18,7 +18,7 @@ from sales.models import PurchaseInvoice, PurchaseReceipt, SalesInvoice
 from .models import (
     MoneyAccount, PartyOpeningBalance, PartyPayment, Transaction,
 )
-from .settlement import attach_settlement, settle_party
+from .settlement import attach_settlement, settle_person
 
 User = get_user_model()
 
@@ -65,9 +65,10 @@ class KhaataFixtures:
             business=self.business, transaction=txn, **{kind: party})
         return txn
 
-    def khaata(self, party=None, kind='supplier'):
+    def khaata(self, party=None):
+        """The side of the party's person that the party's documents sit on."""
         party = party or self.jotun
-        settlement = settle_party(self.business.id, kind, party.id)
+        settlement = settle_person(self.business.id, party.SIDE, party.person_id)
         self.assertInvariant(settlement)
         return settlement
 
@@ -178,7 +179,7 @@ class PoolRuleTests(KhaataFixtures, TestCase):
             business=self.business, supplier=self.jotun, amount=100000,
             as_of_date=datetime.date(2026, 3, 1))
         early = self.purchase('OLD-1', 80000, (2026, 1, 15))
-        self.party_txn('supplier_payment', 120000, (2026, 4, 1))
+        self.party_txn('payment_made', 120000, (2026, 4, 1))
         khaata = self.khaata()
         self.assertEqual(khaata.opening_remaining(), 0)
         self.assertEqual(khaata.applied_to_invoice(early.id), 20000)
@@ -204,7 +205,7 @@ class PoolRuleTests(KhaataFixtures, TestCase):
 
     def test_a_pending_on_account_cheque_settles_nothing(self):
         invoice = self.purchase('P-1', 40000, (2026, 1, 1))
-        self.party_txn('supplier_payment', 40000, (2026, 2, 1), status='PEN')
+        self.party_txn('payment_made', 40000, (2026, 2, 1), status='PEN')
         self.assertEqual(self.status_of(invoice), 'PEN')
         self.assertEqual(self.khaata().balance, 40000)
 
@@ -224,7 +225,7 @@ class PoolRuleTests(KhaataFixtures, TestCase):
     def test_a_debit_note_is_a_debt_a_later_credit_settles(self):
         self.purchase('P-1', 10000, (2026, 1, 1))
         freight = self.party_txn('supplier_debit_note', 20000, (2026, 2, 1))
-        self.party_txn('supplier_payment', 25000, (2026, 3, 1))
+        self.party_txn('payment_made', 25000, (2026, 3, 1))
         khaata = self.khaata()
         self.assertEqual(khaata.balance, 5000)
         # Invoice and transaction ids come from different tables and can
@@ -244,7 +245,7 @@ class PoolRuleTests(KhaataFixtures, TestCase):
         self.party_txn('supplier_credit_note', 2500, (2026, 2, 1))
         fresh = list(PurchaseInvoice.objects.filter(pk__in=[i.pk for i in invoices])
                      .order_by('date_issued'))
-        with self.assertNumQueries(4):   # openings, invoices + receipts x2, pool rows
+        with self.assertNumQueries(5):   # openings, invoices + receipts x2, pool rows, who has paid
             attach_settlement(fresh)
         self.assertEqual([i.payment_status for i in fresh],
                          ['P', 'P', 'PP', 'PEN', 'PEN'])
@@ -269,11 +270,11 @@ class CustomerMirrorTests(KhaataFixtures, TestCase):
             business=self.business, customer=self.customer,
             created_by=self.user, invoice_number='SAL-2', total=128000,
             status='C', date_issued=noon(2026, 5, 17))
-        self.party_txn('customer_receipt', 100000, (2026, 6, 1),
+        self.party_txn('payment_received', 100000, (2026, 6, 1),
                        party=self.customer)
         self.party_txn('customer_credit_note', 7000, (2026, 6, 2),
                        party=self.customer)
-        khaata = self.khaata(self.customer, kind='customer')
+        khaata = self.khaata(self.customer)
         self.assertEqual(khaata.balance, 100000)
         self.assertEqual(self.status_of(first), 'P')
         self.assertEqual(khaata.applied_to_invoice(second.id), 28000)

@@ -103,7 +103,7 @@ class PeopleListTests(PeopleAPIFixture):
 
     def test_a_customer_advance_is_payable(self):
         fatima = self.customer('Fatima Interiors')
-        self.on_account('customer_receipt', 10000, fatima)
+        self.on_account('payment_received', 10000, fatima)
         row = self.row(fatima.person_id)
         self.assertEqual((row['receivable'], row['payable']), (0, 10000))
 
@@ -159,7 +159,7 @@ class PersonCreateAndEditTests(PeopleAPIFixture):
         self.assertEqual(response.status_code, 201, response.content)
         body = response.json()
         self.assertEqual(body['opening_balances']['receivable']['amount'], 5000)
-        self.assertEqual(body['opening_balances']['receivable']['kind'], 'supplier')
+        self.assertEqual(body['opening_balances']['receivable']['pool_side'], 'payable')
         self.assertEqual((body['receivable'], body['payable']), (5000, 0))
         self.assertEqual(body['roles']['supplier']['balance'], -5000)
 
@@ -230,7 +230,7 @@ class PersonDeleteTests(PeopleAPIFixture):
         SalesReceipt.objects.create(sales_invoice=self.sale_invoice, amount=20000)
         self.purchase_invoice = self.purchase(self.ali_supplier, 80000)
         PurchaseReceipt.objects.create(purchase_invoice=self.purchase_invoice, amount=30000)
-        self.received = self.on_account('customer_receipt', 5000, self.ali)
+        self.received = self.on_account('payment_received', 5000, self.ali)
         PartyOpeningBalance.objects.create(business=self.business, customer=self.ali,
                                            amount=15000, as_of_date=datetime.date(2026, 1, 1))
         self.project = Project.objects.create(business=self.business, name='Shop fit-out',
@@ -338,7 +338,7 @@ class DuplicatesAndMergeTests(PeopleAPIFixture):
         kept = self.customer('Hamza Furniture', '0333-4410087')
         other = self.customer('Hamza', '03334410087')
         invoice = self.sale(other, 25000)
-        self.on_account('customer_receipt', 5000, other)
+        self.on_account('payment_received', 5000, other)
         response = self.client.post(f'/people/{kept.person_id}/merge/',
                                     {'other_id': other.person_id}, format='json')
         self.assertEqual(response.status_code, 200, response.content)

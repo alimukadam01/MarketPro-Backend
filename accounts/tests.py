@@ -30,7 +30,7 @@ class MaskedAmountAdminTests(TestCase):
         cls.transaction = Transaction.objects.create(
             business=cls.business,
             account=cls.account,
-            type="customer_receipt",
+            type="payment_received",
             amount=CANARY,
             date="2026-01-15",
         )
@@ -49,7 +49,7 @@ class MaskedAmountAdminTests(TestCase):
             "business": self.business.pk,
             "account": self.account.pk,
             "transfer_account": "",
-            "type": "customer_receipt",
+            "type": "payment_received",
             "amount": "",
             "date": "2026-01-15",
             "payment_method": "cash",

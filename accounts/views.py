@@ -18,12 +18,16 @@ from root.utils import get_active_business, whatsapp_number
 from sales.models import PurchaseReceipt, SalesInvoice, SalesReceipt
 from sales.utils import stop_charge_expenses, sync_charge_expenses
 from .filters import TransactionFilter
-from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, Transaction
+from .khaata.sources import role_side
+from .khaata.types import TYPES
+from .loans import with_repayments
+from .models import MoneyAccount, OpeningNet, PartyOpeningBalance, PartyPayment, Transaction
 from .payments import (
-    ADVANCE_REFUND, other_side_advance, record_party_payment, resolve_party,
+    other_side_advance, record_party_payment, resolve_party,
     settleable_items as party_settleable_items,
 )
 from .permissions import HasAccountingAccess
+from .settlement import settle_person
 from .set_offs import (
     SetOffError, delete_set_off, record_set_off, set_off_group, update_set_off,
 )
@@ -253,7 +257,9 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
         """
         Money in and money out across the rows the table shows - its search,
         its filters and the period. Cleared money only, as on every cash
-        figure; a transfer between the shop's own accounts is neither.
+        figure; a transfer between the shop's own accounts is neither. A cash
+        adjustment is signed, and counts as in or out by its sign, as in the
+        Book of Business (owner, 19 Dec 2026).
         """
         business = get_active_business(request)
         if not business:
@@ -263,10 +269,15 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
 
         period, start, end = period_from_params(request.query_params)
         cleared = self.filter_queryset(self.get_queryset()).cleared()
-        money_in = cleared.filter(type__in=Transaction.IN_TYPES).aggregate(
-            total=Sum('amount'))['total'] or 0
-        money_out = cleared.filter(type__in=Transaction.OUT_TYPES).aggregate(
-            total=Sum('amount'))['total'] or 0
+        adjustments = cleared.filter(type='cash_adjustment')
+
+        def total(rows):
+            return rows.aggregate(total=Sum('amount'))['total'] or 0
+
+        money_in = (total(cleared.filter(type__in=Transaction.IN_TYPES))
+                    + total(adjustments.filter(amount__gt=0)))
+        money_out = (total(cleared.filter(type__in=Transaction.OUT_TYPES))
+                     - total(adjustments.filter(amount__lt=0)))
         return Response({
             'money_in': round(money_in),
             'money_out': round(money_out),
@@ -510,6 +521,8 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
             instance = self.get_object()
             members = self._with_payment_group(
                 [instance], instance.business_id)
+            # K6: a loan takes its recoveries / repayments with it.
+            members = with_repayments(members, instance.business_id)
 
             with db_transaction.atomic():
                 self._delete_with_sources(members)
@@ -625,6 +638,68 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
+    @action(['POST'], detail=False, url_path='delete-preview', url_name='delete-preview')
+    def delete_preview(self, request):
+        """
+        The loans deleting this selection would take, each with the
+        recoveries or repayments that go with it (K6), for the warning shown
+        first (owner, 19 Dec 2026). Worked out as the delete does; changes
+        nothing.
+        """
+        business = get_active_business(request)
+        if not business:
+            return Response(NO_BUSINESS, status=status.HTTP_400_BAD_REQUEST)
+
+        transaction_ids = request.data.get('transaction_ids', [])
+        if not transaction_ids:
+            return Response({'detail': 'Bad Request.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            selected = Transaction.objects.filter(
+                id__in=transaction_ids, business_id=business.id)
+            members = self._with_payment_group(selected, business.id)
+            loans = [txn for txn in members if txn.type in Transaction.LOAN_REPAID_BY]
+            repayments = {}
+            for row in (PartyPayment.objects
+                        .filter(business_id=business.id, loan_id__in=[loan.id for loan in loans])
+                        .select_related('transaction')
+                        .order_by('transaction__date', 'transaction__created_at')):
+                repayments.setdefault(row.loan_id, []).append(row.transaction)
+
+            def row_of(txn):
+                return {'id': txn.id, 'type': txn.type, 'amount': txn.amount,
+                        'date': txn.date.isoformat(), 'reference': txn.reference,
+                        'status': txn.status}
+
+            def on_account(loan):
+                # Paid off it by ordinary payments, which stay when it goes.
+                person_id = getattr(getattr(loan, 'party_payment', None), 'person_id', None)
+                if person_id is None:
+                    return 0
+                khaata = settle_person(business.id, TYPES[loan.type].side, person_id)
+                return round(sum(amount for _, debt, amount in khaata.matches
+                                 if debt.kind == loan.type and debt.id == loan.id))
+
+            with_them = {txn.id for found in repayments.values() for txn in found}
+            loan_ids = {loan.id for loan in loans}
+            return Response({
+                'loans': [{
+                    **row_of(loan),
+                    'person': getattr(getattr(getattr(loan, 'party_payment', None),
+                                              'person', None), 'name', None),
+                    'repayments': [row_of(txn) for txn in repayments.get(loan.id, [])],
+                    'on_account': on_account(loan),
+                } for loan in loans],
+                # The rest of the selection, deleted as before.
+                'others': len({txn.id for txn in members} - loan_ids - with_them),
+            }, status=status.HTTP_200_OK)
+        except Exception as error:
+            print(error)
+            return Response(
+                {'detail': 'Internal Server Error.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
     @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
     def bulk_delete(self, request):
         business = get_active_business(request)
@@ -649,6 +724,8 @@ class TransactionViewSet(PeriodFilterMixin, ModelViewSet):
 
             # Selecting one leg of an allocated payment removes all of it.
             transactions = self._with_payment_group(selected, business.id)
+            # K6: a loan takes its recoveries / repayments with it.
+            transactions = with_repayments(transactions, business.id)
 
             charges = self._charge_expenses(transactions)
             charge_ids = {expense.id for expense in charges}
@@ -784,8 +861,8 @@ class AccountingKPIViewSet(GenericViewSet):
             url_name='opening-balances')
     def opening_balances(self, request):
         """
-        Parties still carrying an unsettled opening balance, with what is left
-        on it. ?party=supplier (default) or ?party=customer.
+        People still carrying an unsettled opening balance, with what is left
+        on it. ?side=payable (default) or ?side=receivable.
 
         Separate from payables/receivables on purpose: those are the whole
         relationship including invoices, while an on-account payment settles
@@ -795,15 +872,16 @@ class AccountingKPIViewSet(GenericViewSet):
         if guard_error:
             return guard_error
 
-        party = request.query_params.get('party', 'supplier')
-        if party not in ('customer', 'supplier'):
+        params = request.query_params
+        side = params.get('side', 'payable')
+        if side not in ('receivable', 'payable'):
             return Response({'detail': 'Bad Request.'},
                             status=status.HTTP_400_BAD_REQUEST)
 
         try:
             return Response(
                 {'opening_balances': uncleared_opening_balances(
-                    business.id, party)},
+                    business.id, side)},
                 status=status.HTTP_200_OK
             )
         except Exception as error:
@@ -836,7 +914,8 @@ class AccountingKPIViewSet(GenericViewSet):
             return guard_error
 
         # ?person_id=&direction=in|out also works for someone without the
-        # role on that side: only the other side's advance is then on offer.
+        # role on that side: nothing to tick, but the money still goes on
+        # account as a person payment.
         params = request.query_params
         person = None
         if params.get('person_id') and params.get('direction') in ('in', 'out'):
@@ -862,22 +941,13 @@ class AccountingKPIViewSet(GenericViewSet):
             person = Role.objects.select_related('person').get(pk=party_id).person
 
         try:
-            advance_role, advance_room = other_side_advance(business.id, party, person)
-            advance = {'kind': ADVANCE_REFUND[party][0], 'role_id': advance_role,
-                       'room': advance_room}
-            if party_id is None:
-                return Response({
-                    'items': [],
-                    'opening_balance': {'amount': 0, 'settled': 0, 'remaining': 0,
-                                        'room': 0, 'as_of_date': None},
-                    'advance': advance,
-                    'has_role': False,
-                }, status=status.HTTP_200_OK)
-
+            # The opening balance is the person's, on the payment's side,
+            # whatever roles they hold.
+            side = role_side(party)
             opening, settled, remaining = opening_balance_remaining(
-                business.id, party, party_id)
+                business.id, side, person.id)
             _, _, room = opening_balance_remaining(
-                business.id, party, party_id, include_pending=True)
+                business.id, side, person.id, include_pending=True)
 
             # as_of_date rides along: the party page needs the STORED date, not
             # today. Without it the form fell back to today's date, so the card
@@ -885,10 +955,11 @@ class AccountingKPIViewSet(GenericViewSet):
             # moved it forward.
             row = OpeningNet.of(
                 PartyOpeningBalance.objects
-                .filter(business_id=business.id).of_role(party, party_id))
+                .filter(business_id=business.id, person_id=person.id).on_side(side))
 
             return Response({
-                'items': party_settleable_items(business.id, party, party_id),
+                'items': (party_settleable_items(business.id, party, party_id)
+                          if party_id is not None else []),
                 'opening_balance': {
                     'amount': opening,
                     'settled': settled,
@@ -896,8 +967,12 @@ class AccountingKPIViewSet(GenericViewSet):
                     'room': room,
                     'as_of_date': row.as_of_date.isoformat() if row else None,
                 },
-                'advance': advance,
-                'has_role': True,
+                # All this side still owes, loans and notes included, and the
+                # other side's advance: what the payment settles, and what it
+                # then brings back, for the dialog's preview.
+                'owed': max(round(settle_person(business.id, side, person.id).balance), 0),
+                'advance': {'room': other_side_advance(business.id, party, person)},
+                'has_role': party_id is not None,
             }, status=status.HTTP_200_OK)
         except Exception as error:
             print(error)

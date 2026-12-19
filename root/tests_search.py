@@ -236,8 +236,8 @@ class MatchingTests(SearchFixture):
     def test_choice_labels_find_their_codes(self):
         account = MoneyAccount.objects.get(id=self.seeded["money_account"])
         receipt = Transaction.objects.create(business=self.business, account=account,
-                                             type="customer_receipt", amount=1200, date=date.today())
-        ids = [h["id"] for h in self.groups(self.run_search("customer payment"))["transaction"]["hits"]]
+                                             type="payment_received", amount=1200, date=date.today())
+        ids = [h["id"] for h in self.groups(self.run_search("payment received"))["transaction"]["hits"]]
         self.assertIn(receipt.id, ids)
         self.assertIn("expense", self.groups(self.run_search("kiraya")))
 
