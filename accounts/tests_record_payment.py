@@ -80,7 +80,7 @@ class RecordPartyPaymentTests(KhaataFixtures, TestCase):
         self.assertEqual(response.status_code, 201, response.json())
         body = response.json()
         self.assertEqual([(row['type'], row['amount']) for row in body],
-                         [('supplier_payment', 25000)])
+                         [('payment_made', 25000)])
 
         # Opening 10k first, then 15k of INV-1; INV-2 untouched.
         self.assertEqual(self.items()['opening_balance']['remaining'], 0)
@@ -137,7 +137,7 @@ class RecordPartyPaymentTests(KhaataFixtures, TestCase):
         body = response.json()
         self.assertEqual([(row['type'], row['amount']) for row in body],
                          [('purchase_payment', 30000),
-                          ('supplier_payment', 20000)])
+                          ('payment_made', 20000)])
         self.assertEqual(len({row['payment_group'] for row in body}), 1)
 
         self.assertEqual(self.fresh(second).receipts_paid, 30000)
@@ -174,7 +174,7 @@ class RecordPartyPaymentTests(KhaataFixtures, TestCase):
         response = self.record(9000, [invoice], party=self.amir)
         self.assertEqual(response.status_code, 201, response.json())
         self.assertEqual([(row['type'], row['amount']) for row in response.json()],
-                         [('sale_payment', 8000), ('customer_receipt', 1000)])
+                         [('sale_payment', 8000), ('payment_received', 1000)])
         self.assertEqual(self.fresh(older).amount_paid, 1000)
 
     # -- pending cheques hold room ----------------------------------------
@@ -188,7 +188,7 @@ class RecordPartyPaymentTests(KhaataFixtures, TestCase):
 
         response = self.cheque(40000)
         self.assertEqual(response.status_code, 201, response.json())
-        cheque = Transaction.objects.get(type='supplier_payment')
+        cheque = Transaction.objects.get(type='payment_made')
         self.assertEqual(cheque.status, 'PEN')
 
         self.assertEqual(self.fresh(first).amount_paid, 0)
@@ -214,7 +214,7 @@ class RecordPartyPaymentTests(KhaataFixtures, TestCase):
     def test_a_cleared_cheque_settles_what_it_held(self):
         first = self.purchase('INV-1', 30000, (2026, 1, 1))
         self.cheque(30000)
-        cheque = Transaction.objects.get(type='supplier_payment')
+        cheque = Transaction.objects.get(type='payment_made')
         self.assertEqual(invoice_room(self.fresh(first)), 30000)
 
         response = self.client.post(f'/transactions/{cheque.id}/mark-cleared/')
@@ -229,14 +229,14 @@ class RecordPartyPaymentTests(KhaataFixtures, TestCase):
         first = self.purchase('INV-1', 30000, (2026, 1, 1))
         second = self.purchase('INV-2', 30000, (2026, 2, 1))
         self.pay_invoice(first, 30000, status='PEN')
-        self.party_txn('supplier_payment', 10000, (2026, 3, 1))
+        self.party_txn('payment_made', 10000, (2026, 3, 1))
 
         self.assertEqual(invoice_room(self.fresh(first)), 0)
         self.assertEqual(invoice_room(self.fresh(second)), 30000)
 
     def test_an_invoice_the_khaata_settled_can_still_be_paid(self):
         invoice = self.purchase('INV-1', 30000, (2026, 1, 1))
-        self.party_txn('supplier_payment', 30000, (2026, 3, 1))
+        self.party_txn('payment_made', 30000, (2026, 3, 1))
         self.assertEqual(self.fresh(invoice).payment_status, 'P')
         self.assertEqual(invoice_room(self.fresh(invoice)), 30000)
 

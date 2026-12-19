@@ -699,7 +699,7 @@ class PersonDetailSerializer(PersonSerializer):
                 'id': opening.id,
                 'amount': opening.amount,
                 'as_of_date': opening.as_of_date.isoformat(),
-                'kind': opening.kind,
+                'pool_side': opening.pool_side,
             }
         return sides
 
@@ -750,7 +750,7 @@ class PersonWriteSerializer(serializers.ModelSerializer):
                 if side in openings:
                     PartyOpeningBalance.objects.create(
                         business_id=business_id, person=person, side=side,
-                        kind=PartyOpeningBalance.opening_kind(person, side),
+                        pool_side=PartyOpeningBalance.opening_pool_side(person, side),
                         amount=abs(openings[side]['amount']),
                         as_of_date=openings[side]['as_of_date'])
         return person

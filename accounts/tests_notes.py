@@ -13,7 +13,7 @@ from sales.models import PurchaseInvoice, PurchaseReceipt
 from .models import (
     MoneyAccount, PartyOpeningBalance, PartyPayment, Transaction,
 )
-from .settlement import settle_parties
+from .settlement import settle
 from .tests_settlement import noon
 from targets.catalogue import get_spec
 
@@ -96,18 +96,18 @@ class NotesAPITests(TestCase):
 
     def test_money_types_still_require_an_account(self):
         response = self.client.post('/transactions/', {
-            'type': 'supplier_payment', 'amount': 1000, 'date': '2026-04-15',
-            'supplier': self.jotun.id}, format='json')
+            'type': 'payment_made', 'amount': 1000, 'date': '2026-04-15',
+            'person': self.jotun.person_id}, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertIn('account', response.json())
 
     def test_on_account_money_must_name_its_party(self):
         response = self.client.post('/transactions/', {
-            'type': 'supplier_payment', 'amount': 1000, 'date': '2026-04-15',
+            'type': 'payment_made', 'amount': 1000, 'date': '2026-04-15',
             'account': self.account.id, 'payment_method': 'cash'},
             format='json')
         self.assertEqual(response.status_code, 400)
-        self.assertIn('supplier', response.json())
+        self.assertIn('person', response.json())
 
     def test_an_unlinked_payment_is_repaired_by_naming_the_supplier(self):
         # How production got supplier payments with no supplier: the create
@@ -115,9 +115,9 @@ class NotesAPITests(TestCase):
         # accepted none. The update screen is where they get fixed.
         orphan = Transaction.objects.create(
             business=self.business, account=self.account,
-            type='supplier_payment', amount=1000,
+            type='payment_made', amount=1000,
             date=datetime.date(2026, 4, 15))
-        body = {'type': 'supplier_payment', 'amount': 1000,
+        body = {'type': 'payment_made', 'amount': 1000,
                 'date': '2026-04-15', 'account': self.account.id,
                 'payment_method': 'cash', 'status': 'C'}
 
@@ -126,10 +126,14 @@ class NotesAPITests(TestCase):
         self.assertEqual(response.status_code, 400)
 
         response = self.client.put(f'/transactions/{orphan.id}/',
-                                   {**body, 'supplier': self.jotun.id},
+                                   {**body, 'person': self.jotun.person_id},
                                    format='json')
         self.assertEqual(response.status_code, 200, response.json())
         detail = self.client.get(f'/transactions/{orphan.id}/').json()
+        # A person payment names the person and keeps their role on its
+        # side as a label (plan R3).
+        self.assertEqual(detail['party_payment']['person']['id'],
+                         self.jotun.person_id)
         self.assertEqual(detail['party_payment']['supplier']['id'],
                          self.jotun.id)
 
@@ -243,7 +247,7 @@ class NotesAPITests(TestCase):
         PartyPayment.objects.create(business=self.business,
                                     supplier=self.jotun, transaction=refund)
 
-        engine = settle_parties(self.business.id, 'supplier')[self.jotun.id]
+        engine = settle(self.business.id, 'payable')[self.jotun.person_id]
         self.assertEqual(round(engine.balance),
                          supplier_balance(self.jotun, self.business.id))
         # 40k + 100k - 20k - 9k(paid on a cancelled invoice) - 15k + 3k + 2k

@@ -26,6 +26,7 @@ from .utils import (
     checkPurchaseInvoiceCreateFields,
     checkSalesInvoiceItemCreateFields,
     invoice_room,
+    invoice_date_error,
     payment_date_error,
     follow_return_cash,
     overpaid_by,
@@ -84,6 +85,26 @@ class LineDisplayMixin:
 
 MAX_EXTRA_CHARGES = 20
 MAX_EXTRA_CHARGE_LABEL = 64
+
+
+class InvoiceDateAfterPaymentsMixin:
+    """
+    A saved invoice can't be re-dated later than any of its payments (K10,
+    owner 13 Dec 2026), the other half of the rule that a payment can't be
+    dated before its invoice (sales.utils.payment_date_error).
+    """
+
+    def validate_date_issued(self, value):
+        # Only a move is checked. An edit that keeps the date - every save
+        # of the form sends it - goes through even on an invoice already
+        # dated after a payment, so old data stays editable until fixed.
+        saved = getattr(self.instance, 'date_issued', None)
+        if saved and value and local_date(saved) == local_date(value):
+            return value
+        error = invoice_date_error(self.instance, value)
+        if error:
+            raise serializers.ValidationError(error)
+        return value
 
 
 class ExtraChargesValidationMixin:
@@ -555,7 +576,8 @@ class PurchaseInvoiceCreateSerializer(serializers.ModelSerializer):
         )
 
 
-class PurchaseInvoiceUpdateSerializer(serializers.ModelSerializer):
+class PurchaseInvoiceUpdateSerializer(InvoiceDateAfterPaymentsMixin,
+                                      serializers.ModelSerializer):
 
     class Meta:
         model = PurchaseInvoice
@@ -664,7 +686,8 @@ class PurchaseInvoiceAndItemsCreateSerializer(serializers.ModelSerializer):
         ]
 
 
-class PurchaseInvoiceAndItemsUpdateSerializer(serializers.ModelSerializer):
+class PurchaseInvoiceAndItemsUpdateSerializer(InvoiceDateAfterPaymentsMixin,
+                                              serializers.ModelSerializer):
     items = serializers.ListField()
     project = serializers.IntegerField(required=False, allow_null=True)
 
@@ -1092,7 +1115,7 @@ class SalesInvoiceCreateSerializer(ExtraChargesValidationMixin,
         return invoice
 
 
-class SalesInvoiceUpdateSerializer(ExtraChargesValidationMixin,
+class SalesInvoiceUpdateSerializer(InvoiceDateAfterPaymentsMixin, ExtraChargesValidationMixin,
                                    serializers.ModelSerializer):
 
     class Meta:
@@ -1279,7 +1302,7 @@ class SalesInvoiceAndItemsCreateSerializer(ExtraChargesValidationMixin,
         ]
 
 
-class SalesInvoiceAndItemsUpdateSerializer(ExtraChargesValidationMixin,
+class SalesInvoiceAndItemsUpdateSerializer(InvoiceDateAfterPaymentsMixin, ExtraChargesValidationMixin,
                                            serializers.ModelSerializer):
 
     items = serializers.ListField()

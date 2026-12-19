@@ -369,7 +369,7 @@ class MeasurementTests(TestCase):
 
     def test_cash_received_nets_refunds_and_ignores_uncleared(self):
         self.cash(1000, 'sale_payment')
-        self.cash(500, 'customer_receipt')
+        self.cash(500, 'payment_received')
         self.cash(200, 'sales_return_refund')
         self.cash(9999, 'sale_payment', status='PEN')   # cheque not cleared
         target = self.q3(data_point='cash_received')

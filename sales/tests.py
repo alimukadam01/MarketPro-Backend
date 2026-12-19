@@ -24,7 +24,7 @@ from .models import (
     SalesInvoiceItem, SalesInvoiceItemDeduction,
 )
 from accounts.models import MoneyAccount, PartyPayment, Transaction
-from accounts.settlement import settle_party
+from accounts.settlement import settle_person
 from accounts.utils import party_invoiced, profit_estimate
 from .models import SalesReceipt
 from .utils import (
@@ -1590,7 +1590,7 @@ class SalesInvoiceChargeExpenseTests(TestCase):
             {
                 "invoice_number": "EXP-13",
                 "customer": str(self.customer.id),
-                "date_issued": "2026-05-15",
+                "date_issued": "2026-05-11",
                 "date_due": FAR_FUTURE,
                 "discount": {"value": 0, "type": "amount"},
                 "tax": {"value": 0, "type": "percentage"},
@@ -1606,8 +1606,9 @@ class SalesInvoiceChargeExpenseTests(TestCase):
         expenses = self.charge_expenses(invoice)
         self.assertEqual([(e.name, e.amount) for e in expenses],
                          [("Delivery", 650)])
-        # And they follow the invoice to its new date.
-        self.assertEqual(expenses[0].transaction_record.date, date(2026, 5, 15))
+        # And they follow the invoice to its new date - one before its
+        # payment of 12 May, since an invoice can't move past its payments (K10).
+        self.assertEqual(expenses[0].transaction_record.date, date(2026, 5, 11))
 
     def test_syncing_again_changes_nothing(self):
         invoice = self.create("EXP-14", self.DELIVERY)
@@ -2181,7 +2182,7 @@ class AutomaticRefundTests(TestCase):
         self.assertEqual(refunds[0].customer_id, self.customer.id)
         # Billed 1000, paid 1500, refunded 500: the khaata is square.
         self.assertEqual(
-            settle_party(self.business.id, "customer", self.customer.id).balance, 0)
+            settle_person(self.business.id, "receivable", self.customer.person_id).balance, 0)
 
     def test_raising_the_discount_also_refunds(self):
         invoice = self.create_sale("REF-2")
@@ -2218,7 +2219,7 @@ class AutomaticRefundTests(TestCase):
         self.assertFalse(Transaction.objects.filter(id=refund.id).exists())
         # The 500 is now the customer's money, held on the khaata.
         self.assertEqual(
-            settle_party(self.business.id, "customer", self.customer.id).balance, -500)
+            settle_person(self.business.id, "receivable", self.customer.person_id).balance, -500)
 
         invoice.refresh_from_db()
         self.update_sale(invoice, keep_grey=False)
@@ -2322,7 +2323,7 @@ class AutomaticRefundTests(TestCase):
         self.assertEqual(txn.amount, 200)
         self.assertEqual(refunds[0].supplier_id, self.supplier.id)
         self.assertEqual(
-            settle_party(self.business.id, "supplier", self.supplier.id).balance, 0)
+            settle_person(self.business.id, "payable", self.supplier.person_id).balance, 0)
 
 
 class PurchaseLineStockOnUpdateTests(TestCase):
