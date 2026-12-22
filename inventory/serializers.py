@@ -5,6 +5,7 @@ from root.serializers import BaseItemSerializer, ProductVariantSerializer, Simpl
 from root.models import Location
 from root.search.labels import product_label
 from .models import Inventory, InventoryItem, LocationStock, StockTransfer, StockTransferItem
+from .signals import record_history_count
 
 class InventoryItemSerializer(BaseItemSerializer):
 
@@ -85,7 +86,7 @@ def stamp_count(values, quantity_set):
 #   quantity_on_hand = quantity - quantity_reserved
 # with reserved at 0, since nothing reserves stock yet (SalesReservation is
 # dead). Every automatic writer - sales, purchases, cancels, returns, the
-# backlog count, RestockSerializer - already moves quantity and on hand
+# backlog count - already moves quantity and on hand
 # together; these two endpoints were the only place a person could make them
 # differ, and on hand is what availability, low stock and the
 # insufficient-stock check read while quantity is what stock value reads.
@@ -191,32 +192,40 @@ class InventoryItemCreateSerializer(serializers.ModelSerializer):
 
 class InventoryItemUpdateSerializer(serializers.ModelSerializer):
     """
-    A changed quantity is a count (§8), dated today unless the user picks an
-    earlier day - a count taken at closing and typed in next morning. The
-    date can only move with a new quantity, and never into the future. On
-    hand follows the quantity (DERIVED_STOCK_FIELDS); reserved is not
-    writable.
+    A count (§8; one rule since 22 Dec, plans/stock-count-fixes.md 4.3): any
+    figure and any date can be saved, never a future date. A changed quantity
+    or a changed count date is a count; a price edit is not. On hand follows
+    the quantity (DERIVED_STOCK_FIELDS); reserved is not writable.
 
-    carry_forward: for a count dated before today, add what has already moved
-    this stock since that day (sold, received, returned - see
-    sales.stock_rule.movements_after) to the typed figure. The user ticks it
-    on the edit screen after seeing those movements; left unticked, the typed
-    figure is saved as it is.
+    A count dated before today always takes in what has already moved this
+    stock since that day (sold, received, returned - sales.stock_rule.
+    movements_after): the count is the shelf on its day, and those came
+    after it. The "include movements since" tick (carry_forward) is gone.
+
+    The latest count wins. A count dated before the stock row's current count
+    goes into the cost history only: the quantity and stock_counted_at, which
+    decides what is held back (sales/stock_rule.py), stay as they are.
 
     locations (the form): what is at each location and when it was counted;
-    a row left as it was is not a count. The default's row is the count
-    above (its date is stock_counted_at, the count rule and carry_forward
-    apply); any other's only sets that location (inventory/locations.
-    count_locations). Without it (imports), `quantity` is the total.
+    a row whose figure and date are both as they were is not a count. The
+    default's row is the count above (its date is stock_counted_at); any
+    other's only sets that location (inventory/locations.count_locations).
+    Without it (imports), `quantity` is the total.
     """
 
-    carry_forward = serializers.BooleanField(
-        write_only=True, required=False, default=False)
     locations = LocationCountSerializer(many=True, write_only=True, required=False)
 
     def is_count(self, attrs):
-        """Only a changed quantity is a count; a price edit is not (§8)."""
-        return 'quantity' in attrs and attrs['quantity'] != self.instance.quantity
+        """A changed quantity or a changed count date; a price edit is not."""
+        if 'quantity' in attrs and attrs['quantity'] != self.instance.quantity:
+            return True
+        day = attrs.get('stock_counted_at')
+        return day is not None and day != self.instance.stock_counted_at
+
+    def is_older(self, day):
+        """Dated before the stock row's current count: history only."""
+        counted = self.instance.stock_counted_at
+        return counted is not None and day < counted
 
     def validate_stock_counted_at(self, value):
         return validate_count_date(value)
@@ -227,74 +236,76 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {'locations': 'Send the locations or a quantity, not both.'})
             attrs['locations'] = self.read_locations(attrs['locations'])
-        elif ('stock_counted_at' in attrs
-                and attrs['stock_counted_at'] != self.instance.stock_counted_at
-                and not self.is_count(attrs)):
-            raise serializers.ValidationError(
-                {'stock_counted_at': DATE_NEEDS_QUANTITY})
         return attrs
 
     def read_locations(self, rows):
-        """The rows that changed, as [(Location, quantity, day)]. A row whose
-        figure is unchanged may not move its count date (DATE_NEEDS_QUANTITY)."""
+        """The rows that are counts, as [(Location, quantity, day)]: the
+        figure or the date differs from what is saved. Without a date, a
+        count is dated today."""
         from .locations import location_rows
         counts = read_location_counts(self.instance.business_id, rows)
         current = {row['location']: row for row in location_rows(self.instance)}
         changed = []
         for location, quantity, day in counts:
             now = current[location.pk]
-            if quantity != now['quantity']:
+            if quantity != now['quantity'] or (day and day != now['counted_at']):
                 changed.append((location, quantity, day or timezone.localdate()))
-            elif day and day != now['counted_at']:
-                raise serializers.ValidationError({'locations': (
-                    f'{location.name}: the count date can only be set together with a new '
-                    'quantity - it says when that figure was counted.')})
         return changed
 
     def save(self, **kwargs):
         from sales.stock_rule import movements_after
 
         values = dict(self.validated_data)
-        carry_forward = values.pop('carry_forward', False)
         if 'locations' in values:
             with transaction.atomic():
-                return self.save_locations(values, carry_forward)
+                return self.save_locations(values)
         counted = self.is_count(values)
+        values.setdefault('quantity', self.instance.quantity)
         values = stamp_count(values, counted)
+        history_only = None
 
         if not counted:
             # Not a count, so nothing may re-date the last one, and on hand
             # is left exactly as it was.
             values.pop('stock_counted_at', None)
             values.pop('quantity', None)
+        elif self.is_older(values['stock_counted_at']):
+            history_only = (values.pop('stock_counted_at'), values.pop('quantity'))
         else:
-            if carry_forward and values['stock_counted_at'] < timezone.localdate():
+            typed = values['quantity']
+            if values['stock_counted_at'] < timezone.localdate():
                 moved = movements_after(
                     self.instance.business_id, self.instance.product_id,
                     values['stock_counted_at'],
                     counted=self.instance.stock_counted_at)
                 values['quantity'] += moved['net']
             derive_on_hand(values, self.instance.quantity_reserved)
-            # The figure counted, before anything carried forward: the cost
-            # history sets the quantity to it on the count's date and walks
-            # the later movements itself (fix plan 5.4).
-            self.instance._counted_figure = self.validated_data['quantity']
+            # The figure counted, before what moved since: the cost history
+            # sets the quantity to it on the count's date and walks the later
+            # movements itself (fix plan 5.4).
+            self.instance._counted_figure = typed
+            self.instance._is_count = True
 
         for attr, value in values.items():
             setattr(self.instance, attr, value)
 
-        self.instance.save()
+        with transaction.atomic():
+            self.instance.save()
+            if history_only:
+                record_history_count(self.instance, *history_only)
         return self.instance
 
-    def save_locations(self, values, carry_forward):
+    def save_locations(self, values):
         """
         The form's save. Counts at other locations first; then a count at the
         default, which sets the total to
 
-            default's figure + carried forward + every other location now
+            default's figure + what moved since its day + every other location now
 
         and records, for the cost history, the total on its day: the
         default's figure + what the other locations held then (others_on).
+        A count at the default dated before the current count is recorded in
+        the history only.
         """
         from .locations import count_locations, default_movements_after, others_on, stored_totals
 
@@ -302,19 +313,26 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
         counts = values.pop('locations')
         count_locations(item, [count for count in counts if not count[0].is_default])
         at_default = next((count for count in counts if count[0].is_default), None)
+        history_only = None
         if at_default is not None:
             default, typed, day = at_default
-            others_now = stored_totals(item.business_id, [item.pk]).get(item.pk, 0)
-            values['quantity'] = typed + others_now
-            if carry_forward and day < timezone.localdate():
-                values['quantity'] += default_movements_after(item, day, default)['net']
-            values['stock_counted_at'] = day
-            derive_on_hand(values, item.quantity_reserved)
-            item._counted_figure = typed + others_on(item, day, default)
+            if self.is_older(day):
+                history_only = (day, typed + others_on(item, day, default))
+            else:
+                others_now = stored_totals(item.business_id, [item.pk]).get(item.pk, 0)
+                values['quantity'] = typed + others_now
+                if day < timezone.localdate():
+                    values['quantity'] += default_movements_after(item, day, default)['net']
+                values['stock_counted_at'] = day
+                derive_on_hand(values, item.quantity_reserved)
+                item._counted_figure = typed + others_on(item, day, default)
+                item._is_count = True
 
         for attr, value in values.items():
             setattr(item, attr, value)
         item.save()
+        if history_only:
+            record_history_count(item, *history_only)
         return item
 
     class Meta:
@@ -322,7 +340,7 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'product', 'quantity', 'quantity_on_hand', 'quantity_reserved','track_code',
             'notes', 'unit_cost', 'unit_price', 'reorder_level', 'stock_counted_at',
-            'carry_forward', 'locations',
+            'locations',
         ]
         # Returned, never taken from the client: see DERIVED_STOCK_FIELDS.
         read_only_fields = DERIVED_STOCK_FIELDS

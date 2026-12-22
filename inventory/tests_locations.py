@@ -44,14 +44,14 @@ class LocationFixture(CostFixture):
     def one(self, source, target, quantity, expect=201):
         return self.transfer(source, target, [(self.tin, quantity)], expect=expect)
 
-    def count(self, rows, expect=200, carry_forward=False, **extra):
+    def count(self, rows, expect=200, **extra):
         """Save the stock row's form: {location: (quantity, counted_at)}."""
         item = self.stock()
         response = self.client.patch(f"/inventory/{item.inventory_id}/items/{item.id}/", {
             "locations": [{"location": location.id, "quantity": quantity,
                            "counted_at": day.isoformat() if day else None}
                           for location, (quantity, day) in rows.items()],
-            "carry_forward": carry_forward, **extra,
+            **extra,
         }, format="json")
         self.assertEqual(response.status_code, expect, response.content)
         return response.json()
@@ -338,7 +338,7 @@ class CountTests(LocationFixture):
         self.buy("2026-11-01", 10, 100)
         self.sell(date_before_today().isoformat(), 2)
         self.one(self.shop, self.store, 4)
-        self.count({self.shop: (9, counted)}, carry_forward=True)
+        self.count({self.shop: (9, counted)})
         item = self.stock()
         self.assertEqual((self.at(self.shop), self.at(self.store), item.quantity), (3, 4, 7))
         self.assertEqual(InventoryCostEntry.objects.get(entry_type="count").quantity, 9)
@@ -364,12 +364,54 @@ class CountTests(LocationFixture):
                           self.stock().quantity), (6, 1, 2, 9))
         self.assertEqual(self.last_quantity_after(), 9)
 
-    def test_an_unchanged_figure_cannot_be_redated(self):
+    def test_an_unchanged_figure_with_a_new_date_is_a_count(self):
+        """Any figure, any date (plans/stock-count-fixes.md 4.3): the same
+        figure on a new date is recorded, +0 at a location."""
         self.buy("2026-11-01", 10, 100)
         self.one(self.shop, self.store, 3)
-        body = self.count({self.store: (3, date_before_today())}, expect=400)
-        self.assertIn("Store", str(body["locations"]))
-        self.count({self.shop: (7, date_before_today())}, expect=400)
+        day = date_before_today()
+        self.count({self.store: (3, day)})
+        row = LocationStock.objects.get(location=self.store)
+        self.assertEqual((row.quantity, row.counted_at), (3, day))
+        entry = InventoryCostEntry.objects.get(entry_type="location_count")
+        self.assertEqual(entry.quantity, 0)
+        self.count({self.shop: (7, None)})  # nothing changed: not a count
+        self.assertIsNone(self.stock().stock_counted_at)
+        self.count({self.shop: (7, timezone.localdate())})
+        item = self.stock()
+        self.assertEqual((item.quantity, item.stock_counted_at), (10, timezone.localdate()))
+        self.assertEqual(InventoryCostEntry.objects.get(entry_type="count").quantity, 10)
+        self.assertEqual(self.last_quantity_after(), 10)
+
+    def test_a_count_older_than_the_latest_goes_into_the_history_only(self):
+        self.buy("2026-11-01", 10, 100)
+        yesterday = timezone.localdate() - timedelta(days=1)
+        self.count({self.shop: (8, yesterday)})
+        self.count({self.shop: (5, yesterday - timedelta(days=1))})
+        item = self.stock()
+        self.assertEqual((item.quantity, item.stock_counted_at), (8, yesterday))
+        self.assertEqual(InventoryCostEntry.objects.filter(entry_type="count").count(), 2)
+        self.assertEqual(self.last_quantity_after(), 8)
+
+    def test_a_location_count_older_than_its_latest_goes_into_the_history_only(self):
+        self.buy("2026-11-01", 10, 100)
+        yesterday = timezone.localdate() - timedelta(days=1)
+        self.count({self.store: (4, yesterday)})
+        self.count({self.store: (2, yesterday - timedelta(days=1))})
+        self.assertEqual((self.at(self.store), self.stock().quantity), (4, 14))
+        older = InventoryCostEntry.objects.filter(entry_type="location_count").order_by("id").last()
+        self.assertEqual(older.quantity, 0)
+        self.assertEqual(self.last_quantity_after(), 14)
+
+    def test_location_counts_that_cancel_out_still_rebuild_the_history(self):
+        """Problem 11: +2 at one location and -2 at another leave the total as
+        it was; the history is rebuilt all the same."""
+        self.buy("2026-11-01", 10, 100)
+        self.one(self.shop, self.store, 3)
+        self.one(self.shop, self.godown, 2)
+        self.count({self.store: (5, None), self.godown: (0, None)})
+        self.assertEqual(self.stock().quantity, 10)
+        self.assertEqual(self.last_quantity_after(), 10)
 
     def test_refused_rows(self):
         self.buy("2026-11-01", 10, 100)

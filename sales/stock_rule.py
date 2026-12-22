@@ -83,9 +83,9 @@ def movements_after(business_id, product_id, day, counted=None):
 
     A count entered late (counted at closing, typed in next morning) is
     dated `day`, but anything recorded since has already moved the old
-    figure. The user can carry these forward onto the count, so stock reads
-    count + received + returned - sold (the "Include these" tick on the
-    inventory edit screen).
+    figure. The count takes them in, so stock reads
+    count + received + returned - sold (plans/stock-count-fixes.md 4.3; the
+    "Include these" tick that made it optional is gone).
 
     Judged by each line's own date, as stock_applies judges it. Sales and
     purchases are read from their stock ledgers, so a line held back by an

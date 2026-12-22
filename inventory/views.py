@@ -132,9 +132,9 @@ class InventoryItemsViewSet(ModelViewSet):
     def movements_after(self, request, inventory_pk=None, pk=None):
         """
         What has already moved this stock at the default location and is
-        dated after ?date= - the figures the edit screen shows before the
-        user decides whether to carry them forward onto a count there dated
-        that day. The save recomputes them, so this is a preview only.
+        dated after ?date= - the figures the edit screen shows for a count
+        there dated that day, which always takes them in. The save
+        recomputes them, so this is a preview only.
         """
         business = get_active_business(request)
         if not business:

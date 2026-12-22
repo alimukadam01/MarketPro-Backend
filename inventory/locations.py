@@ -21,7 +21,7 @@ Only the functions here write LocationStock:
                                       default (the stock row's edit form)
 
 A count at the default is the stock row's own count (stock_counted_at, the
-count rule in sales/stock_rule.py, "include movements since"); counts at
+count rule in sales/stock_rule.py; what moved since its day is taken in); counts at
 other locations only set their own figure (owner, 11 Dec 2026). A 'count'
 entry in the cost history records the TOTAL on its day, so a change at
 another location dated on or before it is added to it (_shift_counts).
@@ -168,11 +168,18 @@ def count_locations(item, counts):
     Counts at locations other than the default: [(location, quantity, day)].
     Each sets what the location holds, dated `day`, and adds the units found
     (or lost) to the total, which the default's figure doesn't change by. A
-    'location_count' row in the cost history records them. Saved with
-    update_fields, so the total's change is not taken for a count at the
+    'location_count' row in the cost history records them, +0 when the
+    figure was right (the count still happened, and moves the date). Saved
+    with update_fields, so the total's change is not taken for a count at the
     default (inventory/signals.py). Call inside a database transaction.
+
+    A count dated before the location's current count goes into the history
+    only, as a +0 row: the latest count wins (plans/stock-count-fixes.md 4.3).
+    The history is rebuilt after any count, even when the changes cancel out
+    (problem 11).
     """
     total = 0
+    counted = False
     for location, quantity, day in counts:
         if location.is_default:
             raise LocationStockError('A count at the default location is the stock count.')
@@ -181,9 +188,16 @@ def count_locations(item, counts):
         row = LocationStock.objects.select_for_update().filter(
             inventory_item=item, location=location).first()
         held = row.quantity if row else 0
-        delta = quantity - held
-        if not delta:
+        counted = True
+        if row is not None and row.counted_at and day < row.counted_at:
+            InventoryCostEntry.objects.create(
+                business_id=item.business_id, inventory_item=item, entry_type='location_count',
+                effective_date=day, quantity=0,
+                reference=(f'Counted at {location.name}: {quantity}, before the latest count '
+                           f'there ({row.counted_at:%d/%m/%Y}), history only'),
+                created_by=audit_context.actor())
             continue
+        delta = quantity - held
         if row is None:
             LocationStock.objects.create(business_id=item.business_id, inventory_item=item,
                                          location=location, quantity=quantity, counted_at=day)
@@ -201,6 +215,7 @@ def count_locations(item, counts):
         item.quantity += total
         item.quantity_on_hand += total
         item.save(update_fields=['quantity', 'quantity_on_hand', 'updated_at'])
+    if counted:
         costs_changed(item.business_id, [item.product_id])
     return total
 

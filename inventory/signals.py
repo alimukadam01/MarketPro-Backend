@@ -44,6 +44,15 @@ def _anchor(item, entry_type, day, **fields):
         effective_date=day, created_by=audit_context.actor(), **fields)
 
 
+def record_history_count(item, day, figure):
+    """A count dated before the stock row's current count. The latest count
+    wins (plans/stock-count-fixes.md 4.3), so this one goes into the cost
+    history only: the quantity and stock_counted_at stay as they are."""
+    _anchor(item, 'count', day, quantity=figure,
+            reference='Stock count (before the latest count)')
+    costs_changed(item.business_id, [item.product_id])
+
+
 @receiver(post_save, sender=InventoryItem)
 def record_cost_anchors(sender, instance, created, raw=False, update_fields=None, **kwargs):
     if raw or update_fields is not None or audit_context.source().startswith('signal:'):
@@ -69,13 +78,17 @@ def record_cost_anchors(sender, instance, created, raw=False, update_fields=None
             _anchor(instance, 'edit', today, unit_cost=money2(instance.unit_cost),
                     previous_cost=money2(cost), reference='Cost edited')
             wrote = True
-        if instance.stock_counted_at and (instance.quantity != quantity
+        # _is_count: the form saved a count whose total may come out as it
+        # was (same date, figure + what moved since = the old total).
+        if instance.stock_counted_at and (getattr(instance, '_is_count', False)
+                                          or instance.quantity != quantity
                                           or instance.stock_counted_at != counted):
             _anchor(instance, 'count', instance.stock_counted_at,
                     quantity=getattr(instance, '_counted_figure', instance.quantity),
                     reference='Stock count')
             wrote = True
 
+    instance._is_count = False
     instance._cost_seen = _seen(instance)
     if wrote:
         costs_changed(instance.business_id, [instance.product_id])

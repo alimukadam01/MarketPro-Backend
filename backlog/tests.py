@@ -17,7 +17,7 @@ from PIL import Image
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import AccessToken
 
-from inventory.models import InventoryItem
+from inventory.models import InventoryCostEntry, InventoryItem
 from root.models import (
     Business, BusinessConfig, City, Customer, Employee, EmployeeAccess, Location, Person, Product,
     ProductVariant, Supplier, Unit,
@@ -1119,12 +1119,10 @@ class CountDateTests(BacklogFixture):
             format='json')
         self.assertEqual(response.status_code, 201, response.content)
 
-    def count(self, quantity, day=None, carry=None):
+    def count(self, quantity, day=None):
         body = {'quantity': quantity, 'quantity_on_hand': quantity}
         if day is not None:
             body['stock_counted_at'] = day.isoformat()
-        if carry is not None:
-            body['carry_forward'] = carry
         return self.owner_client.patch(self.url, body, format='json')
 
     def row(self):
@@ -1139,13 +1137,16 @@ class CountDateTests(BacklogFixture):
         self.assertIn('stock_counted_at', response.json())
         self.assertEqual(self.row(), (50, 50, None))
 
-    def test_the_date_cannot_move_without_a_new_quantity(self):
+    def test_a_new_date_alone_is_a_count(self):
+        # Any figure, any date (plans/stock-count-fixes.md 4.3).
         response = self.owner_client.patch(
             self.url, {'stock_counted_at': self.yesterday.isoformat()}, format='json')
-        self.assertEqual(response.status_code, 400)
-        # Re-sending the same figure is not a new count either.
-        self.assertEqual(self.count(50, self.yesterday).status_code, 400)
-        self.assertEqual(self.row(), (50, 50, None))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.row(), (50, 50, self.yesterday))
+        # The same figure and date again is no new count.
+        self.assertEqual(self.count(50, self.yesterday).status_code, 200)
+        self.assertEqual(
+            InventoryCostEntry.objects.filter(inventory_item=self.stock, entry_type='count').count(), 1)
 
     def test_a_count_on_create_needs_a_quantity_and_no_future_date(self):
         other = ProductVariant.objects.create(base=self.paint, name='Off White', sku='BL-2')
@@ -1167,34 +1168,34 @@ class CountDateTests(BacklogFixture):
 
     # -- a count typed in after the day it was taken ------------------------
 
-    def test_a_backdated_count_without_carry_forward_saves_the_typed_figure(self):
-        self.sale(self.today, 5)
-        self.assertEqual(self.row()[0], 45)
-        response = self.count(80, self.yesterday, carry=False)
+    def test_a_count_older_than_the_latest_changes_nothing_but_the_history(self):
+        self.count(80, self.yesterday)
+        response = self.count(60, self.yesterday - timedelta(days=1))
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self.row(), (80, 80, self.yesterday))
 
-    def test_carry_forward_takes_off_what_was_sold_since(self):
+    def test_a_backdated_count_takes_off_what_was_sold_since(self):
         self.sale(self.today, 5)
-        response = self.count(80, self.yesterday, carry=True)
+        self.assertEqual(self.row()[0], 45)
+        response = self.count(80, self.yesterday)
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self.row(), (75, 75, self.yesterday))
 
-    def test_carry_forward_adds_what_was_received_since(self):
+    def test_a_backdated_count_adds_what_was_received_since(self):
         self.purchase(self.today, 7)
         self.sale(self.today, 2)
-        self.count(80, self.yesterday, carry=True)
+        self.count(80, self.yesterday)
         self.assertEqual(self.row()[0], 85)
 
     def test_a_line_dated_on_the_count_day_is_already_in_the_count(self):
         self.sale(self.yesterday, 4)
         self.sale(self.today, 3)
-        self.count(80, self.yesterday, carry=True)
+        self.count(80, self.yesterday)
         self.assertEqual(self.row()[0], 77)
 
-    def test_carry_forward_does_nothing_for_a_count_dated_today(self):
+    def test_a_count_dated_today_takes_in_nothing(self):
         self.sale(self.today, 5)
-        self.count(80, self.today, carry=True)
+        self.count(80, self.today)
         self.assertEqual(self.row(), (80, 80, self.today))
 
     def test_after_a_backdated_count_later_lines_move_stock_once(self):

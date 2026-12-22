@@ -50,7 +50,6 @@ from .serializers import (
     PurchaseQuotationItemSerializer,
     PurchaseQuotationSerializer,
     PurchaseReceiptCreateSerializer,
-    RestockSerializer,
     ReturnedItemCreateUpdateSerializer,
     SalesInvoiceAndItemsCreateSerializer,
     SalesInvoiceAndItemsUpdateSerializer,
@@ -351,41 +350,6 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
             'user_id': self.request.user.id
         }
 
-    @action(['POST'], detail=True)
-    def restock(self, request, pk=None):
-
-        if request.method == 'POST':
-
-            business = get_active_business(request)
-            if not business:
-                return Response({
-                    'detail': 'No active business exists. Please contact admin.'
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            serializer = RestockSerializer(data=request.data, context={
-                'purchase_invoice_id': self.kwargs['pk'],
-                'business_id': business.id,
-                'inventory_id': business.inventory_glance.id
-            })
-
-            try:
-                serializer.is_valid(raise_exception=True)
-                is_restocked = serializer.save()
-            except Exception as error:
-                print(error)
-                return Response({
-                    'detail': 'Internal Server Error'
-                }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-            if not is_restocked:
-                return Response({
-                    'detail': 'Bad Request.'
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-            return Response({
-                'detail': 'OK'
-            }, status=status.HTTP_200_OK)
-
     @action(['POST'], detail=False, url_path='create-with-items', url_name='create-with-items')
     def create_invoice_and_items(self, request):
         try:
@@ -486,6 +450,10 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
 
 
 class PurchaseInvoiceItemViewSet(ModelViewSet):
+
+    # No DELETE: removing a line here moved no stock and skipped the stock
+    # rules (plans/stock-count-fixes.md 4.2). Lines go with an invoice edit.
+    http_method_names = ['get', 'post', 'put', 'patch', 'head', 'options']
 
     filter_backends = [SearchFilter, DjangoFilterBackend]
     filterset_fields = [
@@ -1050,6 +1018,10 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
 
 
 class SalesInvoiceItemViewSet(ModelViewSet):
+
+    # No DELETE: removing a line here moved no stock and skipped the stock
+    # rules (plans/stock-count-fixes.md 4.2). Lines go with an invoice edit.
+    http_method_names = ['get', 'post', 'put', 'patch', 'head', 'options']
 
     filter_backends = [SearchFilter, DjangoFilterBackend]
     filterset_fields = [
