@@ -165,6 +165,11 @@ class InventoryCostEntry(models.Model):
         # above (+) or below (-) the figure it held. The default's counts are
         # 'count' rows, as before (plans/location-stock.md, 12).
         ('location_count', 'Counted at a location'),
+        # A deleted invoice or return whose stock was left as it was ("Do not
+        # restock" / "Do not take out of stock", sales/deletes.py): the units
+        # it would have moved, so the history still ends on the stock figure.
+        # In (+) at the purchase's cost or the average; out (-) at the average.
+        ('adjustment', 'Stock adjusted'),
     ]
 
     business = models.ForeignKey(Business, models.CASCADE)

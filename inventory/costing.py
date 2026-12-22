@@ -19,12 +19,15 @@ the invoices, so it is rebuilt whenever one of them changes:
               deleted; the average stays                         (anchor)
     location_count  a count at a location other than the default:
               the units found above or below its figure          (anchor)
+    adjustment  a deleted invoice or return whose stock was left as
+              it was (sales/deletes.py): in at its cost, or out at
+              the average                                        (anchor)
 
 Anchors are what a person did; they are kept and only their figures are
 refreshed. Derived rows are deleted and written again on every rebuild.
 
 Same day: opening, purchases, returns, sales, write-offs, location counts,
-then counts and edits. The
+adjustments, then counts and edits. The
 average is never rounded while it is worked out; what is stored (the stock
 row's unit_cost, each sale line's unit_cost_at_sale and the history rows)
 is rounded to 2 decimals, half up.
@@ -43,10 +46,10 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
-ANCHOR_TYPES = ('opening', 'count', 'edit', 'write_off', 'location_count')
+ANCHOR_TYPES = ('opening', 'count', 'edit', 'write_off', 'location_count', 'adjustment')
 DERIVED_TYPES = ('purchase', 'return', 'sale')
 SAME_DAY_ORDER = {'opening': 0, 'purchase': 1, 'return': 2, 'sale': 3, 'write_off': 4,
-                  'location_count': 5, 'count': 6, 'edit': 7}
+                  'location_count': 5, 'adjustment': 6, 'count': 7, 'edit': 8}
 
 RECEIVED_PURCHASE_STATUSES = ('R', 'PR')
 NOT_A_SALE_STATUSES = ('D', 'X')
@@ -229,6 +232,17 @@ def walk(M, item):
                 reference=payload.sales_invoice.invoice_number or ''), quantity, average))
         elif kind in ('write_off', 'location_count'):
             # Units out (stored negative) or in, at the average, which stays.
+            quantity += payload.quantity
+            rows.append(('anchor', payload, quantity, average))
+        elif kind == 'adjustment':
+            # In at its own cost (a kept purchase) averages in as the
+            # purchase did; anything else moves the units at the average.
+            if payload.quantity > 0 and payload.unit_cost is not None:
+                cost = float(payload.unit_cost)
+                if average is None or quantity <= 0:
+                    average = cost
+                else:
+                    average = (quantity * average + payload.quantity * cost) / (quantity + payload.quantity)
             quantity += payload.quantity
             rows.append(('anchor', payload, quantity, average))
         elif kind == 'count':

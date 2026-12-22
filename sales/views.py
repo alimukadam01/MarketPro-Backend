@@ -33,6 +33,10 @@ from .filters import (
 )
 from .models import InvoiceImage, PurchaseInvoice, PurchaseInvoiceItem, PurchaseQuotation, PurchaseQuotationItem, PurchaseReceipt, ReturnedItem, SalesInvoice, SalesInvoiceItem, SalesReceipt
 from .utils import build_whatsapp_payload, invoice_room, overpaid_by, restockOnCancel, returns_follow_customer, sync_charge_expenses, updateInventoryOnSale
+from .deletes import (
+    StockDeleteRefused, delete_purchase_invoices, delete_returns, delete_sales_invoices,
+    keep_requested, preview_purchase_invoices, preview_returns, preview_sales_invoices,
+)
 from .serializers import (
     PaymentReceiptSerializer,
     PurchaseInvoiceAndItemsCreateSerializer,
@@ -230,6 +234,28 @@ class SettledInvoiceViewMixin:
                             status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+
+def stock_delete_response(delete, business_id, ids, request, ok_status=status.HTTP_200_OK):
+    """Run a stock-moving delete (sales/deletes.py) and answer for it: a
+    refusal (an item would go below 0) is a 400 that names the items."""
+    try:
+        delete(business_id, ids, keep=keep_requested(request))
+    except StockDeleteRefused as refused:
+        return Response({
+            'detail': str(refused), 'below_zero': refused.below_zero,
+        }, status=status.HTTP_400_BAD_REQUEST)
+    except Exception as error:
+        print(error)
+        return Response({
+            'detail': 'Internal Server Error.'
+        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    if ok_status == status.HTTP_204_NO_CONTENT:
+        return Response(status=ok_status)
+    return Response({
+        'detail': 'Success.'
+    }, status=ok_status)
+
+
 class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewSet):
 
     filter_backends = [SearchFilter, DjangoFilterBackend]
@@ -390,23 +416,35 @@ class PurchaseInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelVi
 
     @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
     def bulk_delete(self, request):
-        invoice_ids = request.data.get('invoice_ids', [])
-        if not invoice_ids:
+        ids = request.data.get('invoice_ids', [])
+        business = get_active_business(request)
+        if not ids or not business:
             return Response({
                 'detail': 'Bad Request.'
             }, status=status.HTTP_400_BAD_REQUEST)
+        # Only the active business's, and their stock moves back
+        # (sales/deletes.py, plans/stock-count-fixes.md Phase B).
+        return stock_delete_response(delete_purchase_invoices, business.id, ids, request)
 
-        try:
-            PurchaseInvoice.objects.filter(id__in=invoice_ids).delete()
+    @action(['POST'], detail=False, url_path='delete-preview', url_name='delete-preview')
+    def delete_preview(self, request):
+        """What deleting these purchase invoices does to stock, for the warning."""
+        ids = request.data.get('invoice_ids', [])
+        business = get_active_business(request)
+        if not ids or not business:
             return Response({
-                'detail': 'Success.'
-            }, status=status.HTTP_200_OK)
+                'detail': 'Bad Request.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        return Response(preview_purchase_invoices(business.id, ids), status=status.HTTP_200_OK)
 
-        except Exception as error:
-            print(error)
+    def destroy(self, request, *args, **kwargs):
+        business = get_active_business(request)
+        if not business:
             return Response({
-                'detail': 'Internal Server Error.'
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                'detail': 'No active business exists. Please contact admin.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        instance = self.get_object()
+        return stock_delete_response(delete_purchase_invoices, business.id, [instance.pk], request, status.HTTP_204_NO_CONTENT)
 
     @action(['POST'], detail=True, url_path='update-with-items', url_name='update-with-items')
     def update_invoice_and_items(self, request, pk=None):
@@ -805,23 +843,35 @@ class SalesInvoiceViewSet(PeriodFilterMixin, SettledInvoiceViewMixin, ModelViewS
 
     @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
     def bulk_delete(self, request):
-        invoice_ids = request.data.get('invoice_ids', [])
-        if not invoice_ids:
+        ids = request.data.get('invoice_ids', [])
+        business = get_active_business(request)
+        if not ids or not business:
             return Response({
                 'detail': 'Bad Request.'
             }, status=status.HTTP_400_BAD_REQUEST)
+        # Only the active business's, and their stock moves back
+        # (sales/deletes.py, plans/stock-count-fixes.md Phase B).
+        return stock_delete_response(delete_sales_invoices, business.id, ids, request)
 
-        try:
-            SalesInvoice.objects.filter(id__in=invoice_ids).delete()
+    @action(['POST'], detail=False, url_path='delete-preview', url_name='delete-preview')
+    def delete_preview(self, request):
+        """What deleting these sales invoices does to stock, for the warning."""
+        ids = request.data.get('invoice_ids', [])
+        business = get_active_business(request)
+        if not ids or not business:
             return Response({
-                'detail': 'Success.'
-            }, status=status.HTTP_200_OK)
+                'detail': 'Bad Request.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        return Response(preview_sales_invoices(business.id, ids), status=status.HTTP_200_OK)
 
-        except Exception as error:
-            print(error)
+    def destroy(self, request, *args, **kwargs):
+        business = get_active_business(request)
+        if not business:
             return Response({
-                'detail': 'Internal Server Error.'
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                'detail': 'No active business exists. Please contact admin.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        instance = self.get_object()
+        return stock_delete_response(delete_sales_invoices, business.id, [instance.pk], request, status.HTTP_204_NO_CONTENT)
 
     @action(['POST'], detail=True, url_path='update-with-items', url_name='update-with-items')
     def update_invoice_and_items(self, request, pk=None):
@@ -1413,25 +1463,35 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
 
     @action(['POST'], detail=False, url_path='bulk-delete', url_name='bulk-delete')
     def bulk_delete(self, request):
-        returned_item_ids = request.data.get('returned_item_ids', [])
-        if not returned_item_ids:
+        ids = request.data.get('returned_item_ids', [])
+        business = get_active_business(request)
+        if not ids or not business:
             return Response({
                 'detail': 'Bad Request.'
             }, status=status.HTTP_400_BAD_REQUEST)
+        # Only the active business's, and their stock moves back
+        # (sales/deletes.py, plans/stock-count-fixes.md Phase B).
+        return stock_delete_response(delete_returns, business.id, ids, request)
 
-        try:
-            # Only the active business's returns. Each one's cash goes with it
-            # (sales.signals.deleteReturnMoneyEntry).
-            self.get_queryset().filter(id__in=returned_item_ids).delete()
+    @action(['POST'], detail=False, url_path='delete-preview', url_name='delete-preview')
+    def delete_preview(self, request):
+        """What deleting these returns does to stock, for the warning."""
+        ids = request.data.get('returned_item_ids', [])
+        business = get_active_business(request)
+        if not ids or not business:
             return Response({
-                'detail': 'Success.'
-            }, status=status.HTTP_200_OK)
+                'detail': 'Bad Request.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        return Response(preview_returns(business.id, ids), status=status.HTTP_200_OK)
 
-        except Exception as error:
-            print(error)
+    def destroy(self, request, *args, **kwargs):
+        business = get_active_business(request)
+        if not business:
             return Response({
-                'detail': 'Internal Server Error.'
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                'detail': 'No active business exists. Please contact admin.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        instance = self.get_object()
+        return stock_delete_response(delete_returns, business.id, [instance.pk], request, status.HTTP_204_NO_CONTENT)
 
     @action(['POST'], detail=True, url_path='sales-invoice-return', url_name='sales-invoice-return')
     def sales_invoice_return(self, request, pk=None):
