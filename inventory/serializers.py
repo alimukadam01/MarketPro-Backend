@@ -5,7 +5,9 @@ from root.serializers import BaseItemSerializer, ProductVariantSerializer, Simpl
 from root.models import Location
 from root.moments import DayField, local_day, new_moment
 from root.search.labels import product_label
-from .models import Inventory, InventoryItem, LocationStock, StockTransfer, StockTransferItem
+from audit import context as audit_context
+from .models import (Inventory, InventoryCostEntry, InventoryItem, LocationStock, StockTransfer,
+                     StockTransferItem)
 from .signals import record_history_count
 
 class InventoryItemSerializer(BaseItemSerializer):
@@ -200,6 +202,17 @@ class InventoryItemCreateSerializer(serializers.ModelSerializer):
                 LocationStock(business_id=item.business_id, inventory_item=item,
                               location=location, quantity=quantity, counted_at=moment)
                 for location, quantity, moment in others])
+            # And each goes into that location's count history (6.4) as a +0
+            # row: the units are already in the opening count's total, so the
+            # row moves nothing, and deleting it changes only the history
+            # (owner, 23 Dec 2026). A wrong figure is counted again on Update.
+            for location, quantity, moment in others:
+                InventoryCostEntry.objects.create(
+                    business_id=item.business_id, inventory_item=item,
+                    entry_type='location_count', effective_date=moment, quantity=0,
+                    location=location, counted_quantity=quantity,
+                    reference=f'Counted at {location.name}: {quantity}, when the item was created',
+                    created_by=audit_context.actor())
         return item
 
     class Meta:

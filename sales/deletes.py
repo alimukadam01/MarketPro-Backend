@@ -17,10 +17,14 @@ return_applies for returns), by time since plan Phase C: a record issued
 after the count's time moves stock even on the count's day; one tied with it
 (back-dated records sit at 15:00) moves nothing.
 
-No delete takes an item below 0 (its total across locations). Ticking "Do
-not restock" / "Do not take out of stock" (`keep`) leaves stock as it is and
-records a "Stock adjusted" row at the time of the delete instead, so the
-cost history still ends on the stock figure:
+No delete takes an item below 0 (its total across locations), and none is
+refused for it (owner, 23 Dec 2026): an item without enough in stock is
+taken out down to 0, never further, and the units not taken out are
+recorded as a "Stock adjusted" row, the same as a kept line's. The delete
+dialog lists such items before anything changes. Ticking "Do not restock" /
+"Do not take out of stock" (`keep`) leaves stock as it is and records a
+"Stock adjusted" row at the time of the delete instead, so the cost history
+still ends on the stock figure:
 
     a kept sale       -units, at the average (the average stays)
     a kept return     +units, at the average
@@ -45,18 +49,6 @@ from root.search.labels import product_label
 from .models import PurchaseInvoice, PurchaseInvoiceItem, ReturnedItem, SalesInvoice, SalesInvoiceItem
 from .stock_rule import stock_applies
 from .utils import stock_unit_cost
-
-
-class StockDeleteRefused(Exception):
-    """The delete would take an item below 0 and `keep` was not ticked."""
-
-    def __init__(self, below_zero):
-        self.below_zero = below_zero
-        items = '; '.join(f"{row['product']}: takes out {row['takes_out']}, in stock {row['in_stock']}"
-                          for row in below_zero)
-        super().__init__(
-            f'Not enough in stock to take out ({items}). Delete or cancel the sales first, '
-            'or tick "Do not take out of stock".')
 
 
 @dataclass
@@ -84,14 +76,30 @@ class DeletePlan:
             totals[move.product_id] += move.units
         return totals
 
-    def below_zero(self, rows):
-        """The items this delete would take below 0, from the stock rows."""
-        found = []
+    def shortfall(self, rows):
+        """{product_id: units} this delete cannot take out: what would take
+        the item below 0. It is taken out down to 0 (nothing when it is
+        already at or below 0)."""
+        short = {}
         for product_id, units in self.net().items():
             row = rows.get(product_id)
             if units < 0 and row is not None and row.quantity + units < 0:
-                found.append({'product_id': product_id, 'product': product_label(row.product),
-                              'takes_out': -units, 'in_stock': row.quantity})
+                short[product_id] = -units - max(0, row.quantity)
+        return short
+
+    def below_zero(self, rows):
+        """The items without enough in stock, for the dialog: what the
+        delete would take out, what is in stock, what it takes out (down to
+        0) and what it leaves as a stock adjustment."""
+        found = []
+        short = self.shortfall(rows)
+        for product_id, units in self.net().items():
+            if product_id not in short:
+                continue
+            row = rows[product_id]
+            found.append({'product_id': product_id, 'product': product_label(row.product),
+                          'takes_out': -units, 'in_stock': row.quantity,
+                          'taken_out': -units - short[product_id], 'left': short[product_id]})
         return sorted(found, key=lambda row: row['product'])
 
     def preview(self):
@@ -101,7 +109,9 @@ class DeletePlan:
             'items': self.items,
             'returns': self.returns,
             'restocked': sum(move.units for move in self.moves if move.units > 0),
-            'taken_out': -sum(move.units for move in self.moves if move.units < 0),
+            # Without the box: what really comes out, down to 0 at most.
+            'taken_out': (-sum(move.units for move in self.moves if move.units < 0)
+                          - sum(self.shortfall(rows).values())),
             'below_zero': self.below_zero(rows),
         }
 
@@ -189,35 +199,53 @@ def plan_returns(business_id, returns):
 
 
 def carry_out(plan, keep=False):
-    """Move the plan's stock, or with `keep` record the adjustments. Refuses
-    (StockDeleteRefused) an item going below 0 unless `keep`. Call inside a
-    database transaction, before the records are deleted."""
+    """Move the plan's stock, or with `keep` record the adjustments. An item
+    without enough in stock is taken out down to 0, and what is not taken
+    out is recorded as an adjustment. Call inside a database transaction,
+    before the records are deleted."""
     if not plan.moves:
         return
     rows = _stock_rows(plan.business_id, plan.product_ids(), lock=True)
-    if not keep:
-        below = plan.below_zero(rows)
-        if below:
-            raise StockDeleteRefused(below)
-        for product_id, units in plan.net().items():
-            row = rows.get(product_id)
-            if row is None or not units:
-                continue
-            row.quantity += units
-            row.quantity_on_hand += units
-            # update_fields: a delete is not a stock count (inventory/signals.py).
-            row.save(update_fields=['quantity', 'quantity_on_hand', 'updated_at'])
-        return
     now = timezone.now()
     actor = audit_context.actor()
-    InventoryCostEntry.objects.bulk_create([
-        InventoryCostEntry(
+
+    def adjustment(move, units, reference):
+        return InventoryCostEntry(
             business_id=plan.business_id, inventory_item=rows[move.product_id],
-            entry_type='adjustment', effective_date=now, quantity=-move.units,
+            entry_type='adjustment', effective_date=now, quantity=units,
             unit_cost=money2(move.cost) if move.cost is not None else None,
-            reference=f'Deleted {move.reference}, stock left as it was',
-            created_by=actor)
-        for move in plan.moves if move.product_id in rows])
+            reference=reference, created_by=actor)
+
+    if keep:
+        InventoryCostEntry.objects.bulk_create([
+            adjustment(move, -move.units, f'Deleted {move.reference}, stock left as it was')
+            for move in plan.moves if move.product_id in rows])
+        return
+
+    short = plan.shortfall(rows)
+    for product_id, units in plan.net().items():
+        row = rows.get(product_id)
+        if row is None or not units:
+            continue
+        units += short.get(product_id, 0)
+        if not units:
+            continue
+        row.quantity += units
+        row.quantity_on_hand += units
+        # update_fields: a delete is not a stock count (inventory/signals.py).
+        row.save(update_fields=['quantity', 'quantity_on_hand', 'updated_at'])
+    # The units not taken out, line by line, each at its own cost (a
+    # purchase's) or the average (a return's).
+    kept = []
+    for move in plan.moves:
+        left = short.get(move.product_id, 0)
+        if move.units >= 0 or not left:
+            continue
+        units = min(left, -move.units)
+        short[move.product_id] = left - units
+        kept.append(adjustment(
+            move, units, f'Deleted {move.reference}, {units} not taken out: not enough in stock'))
+    InventoryCostEntry.objects.bulk_create(kept)
 
 
 def _delete(plan, keep, queryset):

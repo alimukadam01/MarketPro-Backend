@@ -160,18 +160,37 @@ class PurchaseDeleteTests(DeleteFixture):
         self.assertEqual(response.status_code, 204, response.content)
         self.assert_stock(30)
 
-    def test_refused_below_zero_unless_the_stock_is_kept(self):
+    def test_not_enough_in_stock_takes_out_down_to_0(self):
+        """Owner, 23 Dec 2026: the delete goes ahead; the item is taken out
+        down to 0 and the rest is recorded as a stock adjustment."""
         self.buy("2026-11-01", 20, 1200)
         self.sell("2026-11-03", 12, 1500)
         purchase = self.purchase()
         preview = self.preview("purchase-invoices", [purchase.id])
-        self.assertEqual(preview["below_zero"][0]["takes_out"], 20)
-        self.assertEqual(preview["below_zero"][0]["in_stock"], 8)
-        body = self.delete("purchase-invoices", [purchase.id], expect=400)
-        self.assertEqual(body["below_zero"][0]["in_stock"], 8)
-        self.assertTrue(PurchaseInvoice.objects.filter(pk=purchase.pk).exists())
-        self.assert_stock(8)
+        [row] = preview["below_zero"]
+        self.assertEqual((row["takes_out"], row["in_stock"], row["taken_out"], row["left"]),
+                         (20, 8, 8, 12))
+        self.assertEqual(preview["taken_out"], 8)
+        self.delete("purchase-invoices", [purchase.id])
+        self.assertFalse(PurchaseInvoice.objects.filter(pk=purchase.pk).exists())
+        self.assert_stock(0)
+        [row] = self.adjustments()
+        self.assertEqual((row.quantity, row.unit_cost), (12, 1200))
+        self.assertIn("12 not taken out", row.reference)
 
+    def test_already_below_0_takes_nothing_out(self):
+        self.buy("2026-11-01", 5, 100)
+        self.sell("2026-11-03", 8, 150)
+        self.assert_stock(-3)
+        self.delete("purchase-invoices", [self.purchase().id])
+        self.assert_stock(-3)
+        [row] = self.adjustments()
+        self.assertEqual(row.quantity, 5)
+
+    def test_kept_with_the_box(self):
+        self.buy("2026-11-01", 20, 1200)
+        self.sell("2026-11-03", 12, 1500)
+        purchase = self.purchase()
         self.delete("purchase-invoices", [purchase.id], keep=True)
         self.assertFalse(PurchaseInvoice.objects.filter(pk=purchase.pk).exists())
         self.assert_stock(8)
@@ -181,13 +200,16 @@ class PurchaseDeleteTests(DeleteFixture):
         # average is what it was.
         self.assertEqual(self.stock().unit_cost, 1200)
 
-    def test_a_batch_is_refused_whole(self):
+    def test_a_batch_takes_out_down_to_0(self):
         self.buy("2026-11-01", 5, 100)
-        self.buy("2026-11-02", 5, 100)
+        self.buy("2026-11-02", 5, 300)
         self.sell("2026-11-03", 8, 150)
-        self.delete("purchase-invoices", [self.purchase(1).id, self.purchase(2).id], expect=400)
-        self.assertEqual(PurchaseInvoice.objects.filter(business=self.business).count(), 2)
-        self.assert_stock(2)
+        self.delete("purchase-invoices", [self.purchase(1).id, self.purchase(2).id])
+        self.assertEqual(PurchaseInvoice.objects.filter(business=self.business).count(), 0)
+        self.assert_stock(0)
+        # The 8 not taken out, split over the two lines at their own costs.
+        self.assertEqual(sorted(row.quantity for row in self.adjustments()), [3, 5])
+        self.assertEqual(sum(row.quantity for row in self.adjustments()), 8)
 
     def test_a_purchase_covered_by_a_later_count_takes_nothing_out(self):
         self.buy("2026-11-01", 20, 100)
@@ -216,14 +238,17 @@ class ReturnDeleteTests(DeleteFixture):
         [row] = self.adjustments()
         self.assertEqual((row.quantity, row.unit_cost), (2, None))
 
-    def test_refused_below_zero(self):
+    def test_not_enough_in_stock_takes_out_down_to_0(self):
         self.buy("2026-11-01", 2, 100)
         sale = self.sell("2026-11-03", 2, 150)
         returned = self.restock(self.return_line(sale, 2, "2026-11-05"))
-        self.sell("2026-11-06", 2, 150)
+        self.sell("2026-11-06", 1, 150)
+        self.assert_stock(1)
+        self.delete("returned-items", [returned.id])
+        self.assertFalse(ReturnedItem.objects.filter(pk=returned.pk).exists())
         self.assert_stock(0)
-        self.delete("returned-items", [returned.id], expect=400)
-        self.assertTrue(ReturnedItem.objects.filter(pk=returned.pk).exists())
+        [row] = self.adjustments()
+        self.assertEqual((row.quantity, row.unit_cost), (1, None))
 
     def test_a_return_not_restocked_moves_nothing(self):
         self.buy("2026-11-01", 20, 100)

@@ -104,6 +104,63 @@ class ListTests(CountHistoryFixture):
         self.assertTrue(all("Back Store" not in r for r in references()))
 
 
+class CreatedWithLocationsTests(CountHistoryFixture):
+    """Counts typed at other locations on Create Inventory Item go into
+    those locations' histories as +0 rows: the units are already in the
+    opening count's total (owner, 23 Dec 2026)."""
+
+    def create(self):
+        self.buy("2026-11-01", 1, 100)
+        inventory = self.stock().inventory_id
+        response = self.client.post(f"/inventory/{inventory}/items/", {
+            "product": self.other.id, "unit_cost": 50, "unit_price": 80,
+            "locations": [
+                {"location": self.shop.id, "quantity": 20, "counted_at": days_ago(3).isoformat()},
+                {"location": self.store.id, "quantity": 20, "counted_at": days_ago(3).isoformat()},
+                {"location": self.godown.id, "quantity": 0, "counted_at": None},
+            ],
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.content)
+        self.product = self.other
+
+    def stock(self, product=None):
+        return super().stock(product or getattr(self, "product", None))
+
+    def test_each_location_lists_the_count_typed_on_create(self):
+        self.create()
+        store = self.counts(self.store)
+        self.assertEqual([(r["counted_at"], r["counted"], r["is_latest"]) for r in store],
+                         [(days_ago(3).isoformat(), 20, True)])
+        self.assertEqual([r["counted"] for r in self.counts()], [20])
+        # A location left at 0 was not counted, so it lists nothing.
+        self.assertEqual(self.counts(self.godown), [])
+        entry = self.entry(self.store)
+        self.assertEqual((entry.quantity, entry.counted_quantity), (0, 20))
+        self.assert_settled(40)
+
+    def test_the_history_shows_the_current_name(self):
+        self.create()
+        self.store.name = "Back Store"
+        self.store.save()
+        rows = self.client.get(self.url("cost-history/")).json()["results"]
+        self.assertEqual([r["reference"] for r in rows if r["type"] == "location_count"],
+                         ["Counted at Back Store: 20, when the item was created"])
+
+    def test_deleting_it_changes_only_the_history(self):
+        self.create()
+        self.remove(self.entry(self.store))
+        self.assertEqual(self.counts(self.store), [])
+        self.assertEqual(LocationStock.objects.get(inventory_item=self.stock(),
+                                                   location=self.store).quantity, 20)
+        self.assert_settled(40)
+
+    def test_a_later_count_there_works_as_usual(self):
+        self.create()
+        self.count({self.store: (15, None)})
+        self.assertEqual([r["counted"] for r in self.counts(self.store)], [15, 20])
+        self.assert_settled(35)
+
+
 class DefaultDeleteTests(CountHistoryFixture):
 
     def test_deleting_the_only_count_lets_the_held_back_sale_move_stock(self):

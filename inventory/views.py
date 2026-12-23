@@ -30,7 +30,8 @@ ON_A_TRANSFER = ('This stock appears on a stock transfer. Delete those transfers
 # latest count there (...)". The name shown is the location's current one,
 # through its link; the saved name only once the link is empty.
 COUNTED_AT = re.compile(
-    r'^Counted at .+?: (?=-?\d+ to -?\d+$|-?\d+, before the latest count there)')
+    r'^Counted at .+?: (?=-?\d+ to -?\d+$|-?\d+, before the latest count there'
+    r'|-?\d+, when the item was created$)')
 
 
 def entry_reference(entry):

@@ -34,7 +34,7 @@ from .filters import (
 from .models import InvoiceImage, PurchaseInvoice, PurchaseInvoiceItem, PurchaseQuotation, PurchaseQuotationItem, PurchaseReceipt, ReturnedItem, SalesInvoice, SalesInvoiceItem, SalesReceipt
 from .utils import build_whatsapp_payload, invoice_room, overpaid_by, restockOnCancel, returns_follow_customer, sync_charge_expenses, updateInventoryOnSale
 from .deletes import (
-    StockDeleteRefused, delete_purchase_invoices, delete_returns, delete_sales_invoices,
+    delete_purchase_invoices, delete_returns, delete_sales_invoices,
     keep_requested, preview_purchase_invoices, preview_returns, preview_sales_invoices,
 )
 from .serializers import (
@@ -236,14 +236,10 @@ class SettledInvoiceViewMixin:
 
 
 def stock_delete_response(delete, business_id, ids, request, ok_status=status.HTTP_200_OK):
-    """Run a stock-moving delete (sales/deletes.py) and answer for it: a
-    refusal (an item would go below 0) is a 400 that names the items."""
+    """Run a stock-moving delete (sales/deletes.py) and answer for it. None
+    is refused for stock: an item without enough is taken out down to 0."""
     try:
         delete(business_id, ids, keep=keep_requested(request))
-    except StockDeleteRefused as refused:
-        return Response({
-            'detail': str(refused), 'below_zero': refused.below_zero,
-        }, status=status.HTTP_400_BAD_REQUEST)
     except Exception as error:
         print(error)
         return Response({
