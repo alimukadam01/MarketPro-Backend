@@ -34,7 +34,7 @@ def _match(qs, query, fields):
     return qs
 
 
-def variants(business, query, with_stock=False, limit=LIMIT):
+def variants(business, query, with_stock=False, limit=LIMIT, with_rows=False):
     qs = (ProductVariant.objects
           .filter(base__business_id=business.id, is_active=True, base__is_active=True)
           .select_related('base', 'base__unit')
@@ -60,6 +60,18 @@ def variants(business, query, with_stock=False, limit=LIMIT):
         ).values_list('product_id', flat=True))
         for row in found:
             row['in_stock'] = row['id'] in stocked
+    if with_rows:
+        # An invoice page: a bill may take only an item with a stock row and
+        # a count date (plans/stock-count-fixes.md 7, Q7). Said as 'none' or
+        # 'uncounted', never a figure; nothing for an item that may be picked.
+        counted = dict(InventoryItem.objects.filter(
+            business_id=business.id, product_id__in=[v.id for v in rows],
+        ).values_list('product_id', 'stock_counted_at'))
+        for row in found:
+            if row['id'] not in counted:
+                row['stock_row'] = 'none'
+            elif counted[row['id']] is None:
+                row['stock_row'] = 'uncounted'
     return found
 
 
