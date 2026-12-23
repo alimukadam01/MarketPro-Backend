@@ -637,7 +637,7 @@ def _source_rows(business_id, source, person):
         for returned in returns:
             invoice = returned.invoice_item.sales_invoice if returned.invoice_item else None
             row = {
-                'date': returned.return_date.isoformat(),
+                'date': local_date(returned.return_date).isoformat(),
                 '_seq': returned.created_at.isoformat(),
                 '_order': WALK_ORDER['sales_return'],
                 'role': source.role,
@@ -1387,7 +1387,7 @@ def profit_estimate(business_id, date_from, date_to):
     # totals and net quantities above, so they are not here.
     returns = ReturnedItem.objects.counting().filter(
         business_id=business_id,
-        return_date__gte=date_from, return_date__lte=date_to)
+        return_date__date__gte=date_from, return_date__date__lte=date_to)
     sales_returns = returns.value()
     revenue -= sales_returns
     cogs -= sum(

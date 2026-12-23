@@ -4,6 +4,7 @@ cost saved on its line (inventory/costing.py, plans/inventory-costing.md
 Revision 2). Run through the API, so the rebuild runs as it does for a
 user: once, after the request (CostRebuildMiddleware).
 """
+from root.moments import local_day
 from datetime import date
 
 from django.contrib.auth import get_user_model
@@ -193,7 +194,7 @@ class StockCountTests(CostFixture):
         # 4 counted @ 100 and 4 @ 200, not 10 @ 100.
         self.assertEqual(self.stock().unit_cost, 150)
         count = InventoryCostEntry.objects.get(entry_type="count")
-        self.assertEqual((count.quantity, count.effective_date), (4, date(2026, 2, 1)))
+        self.assertEqual((count.quantity, local_day(count.effective_date)), (4, date(2026, 2, 1)))
 
     def test_a_purchase_held_back_by_a_count_still_prices_the_stock(self):
         """Rule B: a count records how many, never what they cost."""
@@ -290,7 +291,7 @@ class GoLiveTests(CostFixture):
 
         go_live(LIVE)
         count = InventoryCostEntry.objects.get(entry_type="count")
-        self.assertEqual((count.quantity, count.effective_date), (20, date(2026, 2, 1)))
+        self.assertEqual((count.quantity, local_day(count.effective_date)), (20, date(2026, 2, 1)))
         self.assertEqual(self.stock().quantity, 15)
         self.assertEqual(self.stock().unit_cost, 100)
 

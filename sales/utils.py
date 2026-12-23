@@ -640,6 +640,7 @@ def invoice_date_error(invoice, issued):
                  .order_by('return_date')
                  .values_list('return_date', flat=True)
                  .first())
+        first = local_date(first) if first is not None else None
         if first is not None and first < day:
             return (f"An invoice can't be dated after its returns. Its first "
                     f"return is dated {first:%d %b %Y}.")
@@ -1002,7 +1003,7 @@ def record_return_cash(returned, account, user_id=None):
 
     amount = return_cash_amount(returned)
     common = dict(
-        business_id=returned.business_id, account=account, date=returned.return_date,
+        business_id=returned.business_id, account=account, date=local_date(returned.return_date),
         payment_method=ACCOUNT_PAYMENT_METHOD.get(account.type, 'cash'),
         status='C', notes=return_cash_description(returned), created_by_id=user_id)
     if returned.customer_id:
@@ -1023,7 +1024,7 @@ def follow_return_cash(returned):
         return
     amount = return_cash_amount(returned)
     entry.amount = -amount if entry.type == 'cash_adjustment' else amount
-    entry.date = returned.return_date
+    entry.date = local_date(returned.return_date)
     entry.notes = return_cash_description(returned)
     entry.save(update_fields=['amount', 'date', 'notes'])
 

@@ -123,7 +123,7 @@ def sales_returns(business_id, person_ids=None):
         elif value > EPSILON:
             loose.append((row['customer__person_id'], Entry(
                 kind='sales_return', id=row['id'], label=LABELS['sales_return'],
-                date=row['return_date'], amount=value, reference=f"Return #{row['id']}",
+                date=local_date(row['return_date']), amount=value, reference=f"Return #{row['id']}",
                 seq=row['created_at'].isoformat() if row['created_at'] else '')))
     return by_invoice, loose
 

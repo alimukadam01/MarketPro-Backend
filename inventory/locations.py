@@ -21,10 +21,14 @@ Only the functions here write LocationStock:
                                       default (the stock row's edit form)
 
 A count at the default is the stock row's own count (stock_counted_at, the
-count rule in sales/stock_rule.py, "include movements since"); counts at
-other locations only set their own figure (owner, 11 Dec 2026). A 'count'
-entry in the cost history records the TOTAL on its day, so a change at
-another location dated on or before it is added to it (_shift_counts).
+count rule in sales/stock_rule.py; what moved since its time is taken in);
+counts at other locations only set their own figure (owner, 11 Dec 2026). A
+'count' entry in the cost history records the TOTAL at its time, so a change
+at another location at or before it is added to it (_shift_counts).
+
+Counts, write-offs and transfers are times (root/moments.py, plans/stock-
+count-fixes.md Phase C). A transfer is dated the day it is made, so its time
+is when it was saved (created_at).
 """
 from django.db import transaction
 from django.db.models import F, Q, Sum
@@ -32,6 +36,7 @@ from django.utils import timezone
 
 from audit import context as audit_context
 from root.models import Location
+from root.moments import local_day, new_moment
 from root.search.labels import product_label
 
 from .costing import costs_changed, money2
@@ -91,20 +96,24 @@ def unit_abbreviation(product):
     return unit.abv or unit.name
 
 
-def _shift_counts(item, day, delta):
-    """Units found or lost at a location other than the default, dated `day`.
-    Every stock count of this row dated that day or later recorded a total
-    that didn't know of them (a 'count' entry sets the total; the cost
-    history would otherwise undo the change), so they are added to it."""
+def _shift_counts(item, moment, delta, until=None):
+    """Units found or lost at a location other than the default, at
+    `moment`. Every stock count of this row at that time or later (before
+    `until`, when given) recorded a total that didn't know of them (a
+    'count' entry sets the total; the cost history would otherwise undo the
+    change), so they are added to it."""
     if delta:
-        (InventoryCostEntry.objects
-         .filter(inventory_item=item, entry_type='count', effective_date__gte=day)
-         .update(quantity=F('quantity') + delta))
+        counts = InventoryCostEntry.objects.filter(
+            inventory_item=item, entry_type='count', effective_date__gte=moment)
+        if until is not None:
+            counts = counts.filter(effective_date__lt=until)
+        counts.update(quantity=F('quantity') + delta)
 
 
 def location_rows(item):
     """Every location of the stock row's business with what the row holds
-    there and when that was counted; the default first, then A-Z."""
+    there and when that was counted (a time); the default first, then
+    A-Z."""
     stored = {row.location_id: row for row in LocationStock.objects.filter(inventory_item=item)}
     others = sum(row.quantity for row in stored.values())
     rows = []
@@ -121,12 +130,12 @@ def location_rows(item):
     return rows
 
 
-def transferred_out_after(item, day, default):
+def transferred_out_after(item, moment, default):
     """Units of this stock row moved out of the default location by
-    transfers dated after `day`, less those moved into it."""
+    transfers saved after `moment`, less those moved into it."""
     out = 0
     for line in (StockTransferItem.objects
-                 .filter(inventory_item=item, transfer__date__gt=day)
+                 .filter(inventory_item=item, transfer__created_at__gt=moment)
                  .select_related('transfer')):
         transfer = line.transfer
         if transfer.from_location_id == default.pk:
@@ -136,28 +145,28 @@ def transferred_out_after(item, day, default):
     return out
 
 
-def others_on(item, day, default):
-    """What this stock row held at locations other than the default at the
-    end of `day`: today's stored units, less what changed them since - counts
+def others_on(item, moment, default):
+    """What this stock row held at locations other than the default at
+    `moment`: today's stored units, less what changed them since - counts
     there, write-offs, transfers in and out of the default. A change of the
     default location since is not worked back (it moves no units)."""
     now = stored_totals(item.business_id, [item.pk]).get(item.pk, 0)
     later = (InventoryCostEntry.objects
              .filter(inventory_item=item, entry_type__in=('location_count', 'write_off'),
-                     effective_date__gt=day)
+                     effective_date__gt=moment)
              .aggregate(total=Sum('quantity'))['total'] or 0)
-    return now - later - transferred_out_after(item, day, default)
+    return now - later - transferred_out_after(item, moment, default)
 
 
-def default_movements_after(item, day, default):
+def default_movements_after(item, moment, default):
     """What has moved the default location's units of this stock row since
-    `day`: sold, received, returned (sales/stock_rule.movements_after) and
-    transferred out to other locations - the figures "include movements
-    since" adds to a count at the default."""
+    `moment` (a count's time): sold, received, returned (sales/stock_rule.
+    movements_after) and transferred out to other locations - what a
+    back-dated count at the default takes in."""
     from sales.stock_rule import movements_after
-    moved = movements_after(item.business_id, item.product_id, day,
+    moved = movements_after(item.business_id, item.product_id, moment,
                             counted=item.stock_counted_at)
-    out = transferred_out_after(item, day, default) if default else 0
+    out = transferred_out_after(item, moment, default) if default else 0
     moved['transferred_out'] = out
     moved['net'] -= out
     return moved
@@ -166,13 +175,22 @@ def default_movements_after(item, day, default):
 def count_locations(item, counts):
     """
     Counts at locations other than the default: [(location, quantity, day)].
-    Each sets what the location holds, dated `day`, and adds the units found
-    (or lost) to the total, which the default's figure doesn't change by. A
-    'location_count' row in the cost history records them. Saved with
-    update_fields, so the total's change is not taken for a count at the
-    default (inventory/signals.py). Call inside a database transaction.
+    Each sets what the location holds, at the count's time (now for today,
+    15:00 for an earlier day: root/moments.py), and adds the units found (or
+    lost) to the total, which the default's figure doesn't change by. A
+    'location_count' row in the cost history records them, +0 when the
+    figure was right (the count still happened, and moves the date), with
+    its location and the figure counted. Saved with update_fields, so the
+    total's change is not taken for a count at the default (inventory/
+    signals.py). Call inside a database transaction.
+
+    A count before the location's current count goes into the history only,
+    as a +0 row: the latest count wins (plans/stock-count-fixes.md 4.3).
+    The history is rebuilt after any count, even when the changes cancel out
+    (problem 11).
     """
     total = 0
+    counted = False
     for location, quantity, day in counts:
         if location.is_default:
             raise LocationStockError('A count at the default location is the stock count.')
@@ -181,26 +199,35 @@ def count_locations(item, counts):
         row = LocationStock.objects.select_for_update().filter(
             inventory_item=item, location=location).first()
         held = row.quantity if row else 0
-        delta = quantity - held
-        if not delta:
+        counted = True
+        moment = new_moment(day)
+        if row is not None and row.counted_at and moment < row.counted_at:
+            InventoryCostEntry.objects.create(
+                business_id=item.business_id, inventory_item=item, entry_type='location_count',
+                effective_date=moment, quantity=0, location=location, counted_quantity=quantity,
+                reference=(f'Counted at {location.name}: {quantity}, before the latest count '
+                           f'there ({local_day(row.counted_at):%d/%m/%Y}), history only'),
+                created_by=audit_context.actor())
             continue
+        delta = quantity - held
         if row is None:
             LocationStock.objects.create(business_id=item.business_id, inventory_item=item,
-                                         location=location, quantity=quantity, counted_at=day)
+                                         location=location, quantity=quantity, counted_at=moment)
         else:
-            row.quantity, row.counted_at = quantity, day
+            row.quantity, row.counted_at = quantity, moment
             row.save(update_fields=['quantity', 'counted_at', 'updated_at'])
         InventoryCostEntry.objects.create(
             business_id=item.business_id, inventory_item=item, entry_type='location_count',
-            effective_date=day, quantity=delta,
+            effective_date=moment, quantity=delta, location=location, counted_quantity=quantity,
             reference=f'Counted at {location.name}: {held} to {quantity}',
             created_by=audit_context.actor())
-        _shift_counts(item, day, delta)
+        _shift_counts(item, moment, delta)
         total += delta
     if total:
         item.quantity += total
         item.quantity_on_hand += total
         item.save(update_fields=['quantity', 'quantity_on_hand', 'updated_at'])
+    if counted:
         costs_changed(item.business_id, [item.product_id])
     return total
 
@@ -388,7 +415,7 @@ def delete_location(location, confirm_name=None):
     """
     Delete a location that isn't the default. What it holds is removed from
     stock (owner, 11 Dec 2026): a write_off row in each stock row's cost
-    history, dated today, the total down by those units and the cost history
+    history, at the time of the delete, the total down by those units and the cost history
     rebuilt (the average stays; the stock value drops). Transfers keep its
     name. One database transaction. When it holds stock, `confirm_name` must
     be its name, as when deleting a person.
@@ -401,7 +428,7 @@ def delete_location(location, confirm_name=None):
     if holds_stock and (confirm_name or '').strip().casefold() != location.name.strip().casefold():
         raise LocationStockError(
             f'{location.name} holds stock. Type its name to confirm the delete.')
-    today = timezone.localdate()
+    now = timezone.now()
     with transaction.atomic():
         rows = list(LocationStock.objects.select_for_update().filter(location=location))
         items = _locked_items(location.business_id, [row.inventory_item_id for row in rows])
@@ -412,10 +439,10 @@ def delete_location(location, confirm_name=None):
             item = items[row.inventory_item_id]
             InventoryCostEntry.objects.create(
                 business_id=item.business_id, inventory_item=item, entry_type='write_off',
-                effective_date=today, quantity=-row.quantity,
+                effective_date=now, quantity=-row.quantity,
                 reference=f'Location "{location.name}" deleted',
                 created_by=audit_context.actor())
-            _shift_counts(item, today, -row.quantity)
+            _shift_counts(item, now, -row.quantity)
             item.quantity -= row.quantity
             item.quantity_on_hand -= row.quantity
             # update_fields: a quantity change here is not a count
