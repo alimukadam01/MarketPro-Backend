@@ -150,10 +150,11 @@ class PurchaseInvoiceFilter(filters.FilterSet):
     date_issued_to = filters.DateFilter(
         field_name='date_issued', lookup_expr='date__lte')
 
+    # delivery is a time since plans/stock-count-fixes.md 6.2: its date part.
     delivery_from = filters.DateFilter(
-        field_name='delivery', lookup_expr='gte')
+        field_name='delivery', lookup_expr='date__gte')
     delivery_to = filters.DateFilter(
-        field_name='delivery', lookup_expr='lte')
+        field_name='delivery', lookup_expr='date__lte')
 
     date_due_from = filters.DateFilter(
         field_name='date_due', lookup_expr='gte')

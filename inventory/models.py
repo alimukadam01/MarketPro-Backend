@@ -3,6 +3,7 @@ from django.conf import settings
 from root.utils import generateTransactionId
 from django.db.models.functions import Coalesce
 from root.models import BaseQuerySet, Business, BaseItem, Location, ProductVariant
+from root.moments import MomentField
 # from sales.utils import printObject
 
 # Create your models here.
@@ -107,12 +108,16 @@ class InventoryItem(BaseItem):
     unit_price = models.FloatField(null=True, blank=True)
     reorder_level = models.IntegerField(null=True, blank=True)
     last_transaction = models.CharField(max_length=256, null=True, blank=True)
-    # The day a person last counted this stock and typed the figure in
-    # (§8). A sale or purchase dated on or before it is already in that
-    # count, so it does not move stock again (sales/stock_rule.py). Set by
-    # a person's quantity edit or an import - never by a sale, purchase,
-    # return or price change, so not "last updated at".
-    stock_counted_at = models.DateField(null=True, blank=True)
+    # When a person last counted this stock at the default location and
+    # typed the figure in (§8): the latest count's time (root/moments.py).
+    # A sale or purchase at or before it is already in that count, so it does
+    # not move stock again (sales/stock_rule.py). Set by a count or an import
+    # - never by a sale, purchase, return or price change, so not "last
+    # updated at".
+    stock_counted_at = MomentField(null=True, blank=True)
+    # Where the Cost history panel starts (plans/stock-count-fixes.md 6.5):
+    # a day, Karachi time. Empty shows all of it. Changes no figure.
+    history_cutover_date = models.DateField(null=True, blank=True)
 
     def __str__(self):
         return f"{self.quantity} x {self.product.base.name} ({self.product.name})"
@@ -165,14 +170,28 @@ class InventoryCostEntry(models.Model):
         # above (+) or below (-) the figure it held. The default's counts are
         # 'count' rows, as before (plans/location-stock.md, 12).
         ('location_count', 'Counted at a location'),
+        # A deleted invoice or return whose stock was left as it was ("Do not
+        # restock" / "Do not take out of stock", sales/deletes.py): the units
+        # it would have moved, so the history still ends on the stock figure.
+        # In (+) at the purchase's cost or the average; out (-) at the average.
+        ('adjustment', 'Stock adjusted'),
     ]
 
     business = models.ForeignKey(Business, models.CASCADE)
     inventory_item = models.ForeignKey(InventoryItem, models.CASCADE, related_name='cost_history')
     entry_type = models.CharField(max_length=16, choices=TYPE_CHOICES)
-    effective_date = models.DateField()
-    # Units in (+) or out (-); for a count, the figure counted.
+    # When it happened (root/moments.py): same-day rows are ordered by time.
+    effective_date = MomentField()
+    # Units in (+) or out (-); for a count, the total it set.
     quantity = models.IntegerField(default=0)
+    # A location_count's location (empty once that location is deleted). A
+    # 'count' is always the default location's.
+    location = models.ForeignKey(
+        Location, models.SET_NULL, null=True, blank=True, related_name='+')
+    # The figure typed: a count's at the default, a location_count's at its
+    # location. Empty on rows saved before it was kept, where a count's
+    # quantity is the figure.
+    counted_quantity = models.IntegerField(null=True, blank=True)
     # A purchase's cost a unit (tax in), a sale's saved cost, an edit's or an
     # opening's typed cost.
     unit_cost = models.FloatField(null=True, blank=True)
@@ -214,9 +233,9 @@ class LocationStock(models.Model):
         InventoryItem, models.CASCADE, related_name='location_stock')
     location = models.ForeignKey(Location, models.CASCADE, related_name='stock')
     quantity = models.IntegerField(default=0)
-    # The day this location's figure was last counted. The default location's
-    # is the stock row's stock_counted_at.
-    counted_at = models.DateField(null=True, blank=True)
+    # When this location's figure was last counted (root/moments.py). The
+    # default location's is the stock row's stock_counted_at.
+    counted_at = MomentField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

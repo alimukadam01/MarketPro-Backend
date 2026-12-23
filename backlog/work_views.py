@@ -24,6 +24,7 @@ from audit.helpers import audited_bulk_create, audited_update
 from inventory.models import InventoryItem
 from inventory.serializers import derive_on_hand, validate_count_date
 from root.models import ProductVariant
+from root.moments import local_day, new_moment
 from root.new_records import create_customer, create_supplier, supplier_label
 from root.utils import get_active_business, local_date
 from sales.lines import display_extra_fields, field_labels
@@ -37,13 +38,44 @@ from . import lookups, new_products
 from .access import HasActiveBusiness, IsEntryWorker, is_owner
 from .glossary import current_version
 from .models import BacklogEntry, BacklogNewRecord, BacklogType, GlossaryEntry, GlossarySuggestion
-from .outputs import OutputInUse, delete_output, describe, record_output
+from .outputs import OutputInUse, delete_output, describe, record_output, variant_label
 from .serializers import (
     GlossaryEntrySerializer, GlossarySuggestionCreateSerializer, WorkEntrySerializer,
     WorkQueueItemSerializer,
 )
 
 NOT_YOURS = {'detail': 'This page is not one you are working on.'}
+
+
+def require_counted_stock(business, items):
+    """
+    A backlog bill takes only items with a stock row and a count date
+    (plans/stock-count-fixes.md 7, problem 8, Q7). Without a row, the line
+    waits and moves stock the day the item is first bought and the bill is
+    saved again; without a count date, an old bill moves today's stock. The
+    shop adds the item, or counts it, on request: never from the backlog.
+    Every line is checked, a saved one too, since saving the bill again is
+    what would move its stock.
+    """
+    ids = []
+    for item in items:
+        try:
+            ids.append(int(item.get('product_id')))
+        except (TypeError, ValueError):
+            continue
+    counted = dict(InventoryItem.objects.filter(business_id=business.id, product_id__in=ids)
+                   .values_list('product_id', 'stock_counted_at'))
+    for variant_id in ids:
+        if variant_id in counted and counted[variant_id] is not None:
+            continue
+        variant = ProductVariant.objects.select_related('base').get(pk=variant_id)
+        if variant_id not in counted:
+            message = (f"{variant_label(variant)} isn't in stock. "
+                       'Ask someone with Inventory access to add it.')
+        else:
+            message = (f'{variant_label(variant)} has no count date. '
+                       'Ask someone with Inventory access to count it.')
+        raise serializers.ValidationError({'items': [message]})
 
 
 class StockLineSerializer(serializers.Serializer):
@@ -292,6 +324,7 @@ class BacklogWorkViewSet(GenericViewSet):
         serializer = serializer_class(data=request.data, context={
             'business_id': business.id, 'user_id': request.user.id})
         serializer.is_valid(raise_exception=True)
+        require_counted_stock(business, serializer.validated_data['items'])
         with transaction.atomic():
             invoice = serializer.save()
             output = record_output(entry, invoice, request.user)
@@ -426,12 +459,13 @@ class BacklogWorkViewSet(GenericViewSet):
     def _row_changes(self, values, reserved=0):
         """Stock row fields from a list line. A count sets the quantity, on
         hand follows it (inventory.serializers.DERIVED_STOCK_FIELDS), and the
-        count is dated (§8). `reserved` is the existing row's."""
+        count is timed (§8): now for today, 15:00 for an earlier day
+        (root/moments.py). `reserved` is the existing row's."""
         changes = {}
         if values.get('quantity') is not None:
             changes['quantity'] = values['quantity']
             derive_on_hand(changes, reserved)
-            changes['stock_counted_at'] = values.get('counted_at') or timezone.localdate()
+            changes['stock_counted_at'] = new_moment(values.get('counted_at') or timezone.localdate())
         for field in ('unit_price', 'unit_cost', 'reorder_level'):
             if values.get(field) is not None:
                 changes[field] = values[field]
@@ -510,7 +544,7 @@ class BacklogWorkViewSet(GenericViewSet):
                           # plan 5.3), so the screen adds it up the same way.
                           tax_after_discount=invoice.tax_after_discount)
         else:
-            values.update(delivery=invoice.delivery, status=invoice.status)
+            values.update(delivery=local_day(invoice.delivery), status=invoice.status)
         return values
 
     def _update_output(self, request, entry, output):
@@ -542,6 +576,7 @@ class BacklogWorkViewSet(GenericViewSet):
         serializer = serializer_class(output.record, data=request.data, context={
             'business_id': self.business().id, 'user_id': request.user.id})
         serializer.is_valid(raise_exception=True)
+        require_counted_stock(self.business(), serializer.validated_data['items'])
         # The update gives a removed sales line's stock back itself
         # (sales/utils.py return_removed_sales_line), as on the invoice screens.
         with transaction.atomic():
@@ -613,8 +648,14 @@ class BacklogWorkViewSet(GenericViewSet):
         query = request.query_params.get('q', '')
         # ?all=1: every record, for a picker that filters on the page.
         limit = None if request.query_params.get('all') == '1' else lookups.LIMIT
-        if kind == 'variants' and request.query_params.get('stock') == '1':
-            return Response(lookups.variants(self.business(), query, with_stock=True, limit=limit))
+        if kind == 'variants':
+            # ?stock=1: a sales page, which labels what has run out. ?rows=1:
+            # an invoice page, which can't pick an item without a stock row
+            # or a count date.
+            return Response(lookups.variants(
+                self.business(), query, limit=limit,
+                with_stock=request.query_params.get('stock') == '1',
+                with_rows=request.query_params.get('rows') == '1'))
         return Response(finder(self.business(), query, limit=limit))
 
     @action(['GET'], detail=False, url_path='glossary', url_name='glossary')

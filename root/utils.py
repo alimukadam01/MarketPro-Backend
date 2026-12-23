@@ -48,11 +48,12 @@ def local_date(value=None):
 
     Calling .date() straight on a model's datetime gives the UTC date, which
     is a day behind for the first hours of every local day. Pass nothing to
-    get today.
+    get today; a plain date is returned as it is.
     """
     if not value:
         return timezone.localdate()
-    return timezone.localtime(value).date()
+    from root.moments import local_day
+    return local_day(value)
 
 def whatsapp_number(phone, country_code='92'):
     """

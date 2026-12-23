@@ -38,6 +38,7 @@ from django.db import transaction as db_transaction
 from django.db.models import Sum
 
 from root.models import Customer, Supplier
+from root.utils import local_date
 from sales.models import PurchaseInvoice, SalesInvoice
 from sales.utils import invoice_room, live_receipt_total
 
@@ -149,7 +150,8 @@ def settleable_items(business_id, party, party_id):
             'label': invoice.invoice_number or f'#{invoice.id}',
             'sub': ('Covered by the khaata; paying it returns the advance'
                     if covered and owed < 1 else None),
-            'date': invoice.date_issued.date().isoformat()
+            # The Karachi date: .date() would give the UTC one (root/moments.py).
+            'date': local_date(invoice.date_issued).isoformat()
             if invoice.date_issued else None,
             'total': round(total),
             'room': room,

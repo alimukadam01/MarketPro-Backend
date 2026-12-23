@@ -15,3 +15,11 @@ class RootConfig(AppConfig):
         from django.utils.module_loading import autodiscover_modules
         autodiscover_modules("search")
         import root.search_types  # noqa: F401
+
+        # Times set as dates (root/moments.py, plans/stock-count-fixes.md
+        # 6.2): every ModelSerializer shows a MomentField as its Karachi
+        # date, and an invoice's date_issued as the date+time it always was.
+        from rest_framework import serializers
+        from root.moments import DayField, IssuedField, IssuedMomentField, MomentField
+        serializers.ModelSerializer.serializer_field_mapping[MomentField] = DayField
+        serializers.ModelSerializer.serializer_field_mapping[IssuedMomentField] = IssuedField

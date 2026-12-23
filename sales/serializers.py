@@ -8,6 +8,7 @@ from rest_framework import serializers
 from projects.models import ProjectPurchaseInvoice, ProjectSalesInvoice
 from core.serializers import SimpleUserSerializer
 from accounts.models import MoneyAccount
+from root.moments import DayField
 from root.utils import local_date
 from inventory.costing import money2
 from root.models import Customer, Location, ProductVariant
@@ -1146,66 +1147,6 @@ class CompleteSalesInvoiceItemSerializer(SimpleSalesInvoiceItemSerializer):
     sales_invoice = SimpleSalesInvoiceSerializer()
 
 
-class RestockSerializer(serializers.Serializer):
-    # No location: stock lands on the default location (plans/location-stock.md).
-
-    def save(self, **kwargs):
-
-        purchase_invoice_items = PurchaseInvoiceItem.objects.filter(
-            purchase_invoice_id=self.context['purchase_invoice_id']
-        )
-
-        if not purchase_invoice_items:
-            return False
-
-        invoice_items_map = {
-            item.product.id: item for item in purchase_invoice_items
-        }
-
-        product_ids = [item.product.id for item in purchase_invoice_items]
-        product_ids = set(purchase_invoice_items.values_list(
-            'product_id', flat=True))
-        inventory_items = InventoryItem.objects.filter(
-            inventory_id=self.context['inventory_id'],
-            product_id__in=product_ids
-        )
-
-        existing_products = set(
-            inventory_items.values_list('product_id', flat=True))
-        new_inventory_products = product_ids - existing_products
-
-        # Quantity and on hand move together here, as everywhere stock moves
-        # (inventory.serializers.DERIVED_STOCK_FIELDS): these rows reserve
-        # nothing, so on hand is the quantity.
-        new_inventory_items = [InventoryItem(
-            inventory_id=self.context['inventory_id'],
-            business_id=self.context['business_id'],
-            product_id=item.product.id,
-            quantity=item.quantity,
-            track_code=item.track_code,
-            notes=item.notes,
-            quantity_on_hand=item.quantity,
-            unit_cost=item.unit_cost
-        ) for item in purchase_invoice_items if item.product.id in new_inventory_products]
-
-        for item in inventory_items:
-            invoice_item = invoice_items_map.get(item.product.id)
-            if invoice_item:
-                item.quantity += invoice_item.quantity
-                item.quantity_on_hand += invoice_item.quantity
-                item.unit_cost = invoice_item.unit_cost
-                item.notes = invoice_item.notes
-
-        with transaction.atomic():
-            audited_bulk_create(InventoryItem, new_inventory_items)
-            audited_bulk_update(InventoryItem, inventory_items, [
-                'quantity', 'quantity_on_hand',
-                'unit_cost', 'notes'
-            ])
-
-        return True
-
-
 class SalesInvoiceAndItemsCreateSerializer(ExtraChargesValidationMixin,
                                            serializers.ModelSerializer):
 
@@ -1565,7 +1506,8 @@ class ReturnedItemCreateUpdateSerializer(serializers.ModelSerializer):
     customer = serializers.PrimaryKeyRelatedField(
         queryset=Customer.objects.none(), required=False, allow_null=True)
     quantity = serializers.IntegerField(min_value=1)
-    return_date = serializers.DateField(required=False)
+    # A time shown and taken as its Karachi date (root/moments.py).
+    return_date = DayField(required=False)
     unit_price = serializers.FloatField(required=False, allow_null=True, min_value=0)
     # The Cash given back switch and the account the cash left.
     cash_back = serializers.BooleanField(write_only=True, required=False, default=False)
@@ -1685,8 +1627,11 @@ class ReturnedItemCreateUpdateSerializer(serializers.ModelSerializer):
         attrs.pop('cash_back', None)
         attrs.pop('account', None)
 
+        # return_date is a time sent as a date (root/moments.py): its date
+        # is what can change.
         changes = {name for name, value in attrs.items()
-                   if getattr(instance, name) != value}
+                   if (local_date(getattr(instance, name)) if name == 'return_date'
+                       else getattr(instance, name)) != value}
         if instance.is_returned:
             locked = changes - set(self.AFTER_RETURNED)
             if locked:

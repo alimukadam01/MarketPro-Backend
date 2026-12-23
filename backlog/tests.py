@@ -4,11 +4,12 @@ The backlog data entry pipeline (plans/backlog-data-entry.md, M1-M7).
 Requests carry a real JWT (audit/tests.py explains why), and uploaded files
 go to a temporary MEDIA_ROOT.
 """
+from root.moments import local_day, new_moment
 import io
 import shutil
 import tempfile
 import zipfile
-from datetime import timedelta
+from datetime import date, timedelta
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
@@ -17,7 +18,7 @@ from PIL import Image
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import AccessToken
 
-from inventory.models import InventoryItem
+from inventory.models import InventoryCostEntry, InventoryItem
 from root.models import (
     Business, BusinessConfig, City, Customer, Employee, EmployeeAccess, Location, Person, Product,
     ProductVariant, Supplier, Unit,
@@ -74,6 +75,11 @@ class BacklogFixture(TestCase):
         cls.stock = InventoryItem.objects.create(
             business=cls.business, inventory=cls.business.inventory_glance, product=cls.white,
             quantity=50, quantity_on_hand=50, unit_price=2150, unit_cost=1800)
+        # Counted long ago: a backlog bill takes only a counted item
+        # (plans/stock-count-fixes.md 7), and these bills are later. Set
+        # directly, as StockCountTests does, so no count row is written.
+        InventoryItem.objects.filter(pk=cls.stock.pk).update(stock_counted_at=new_moment(date(2020, 1, 1)))
+        cls.stock.refresh_from_db()
         cls.typist = cls._entry_user('typist@example.com')
         cls.second = cls._entry_user('second@example.com')
 
@@ -582,6 +588,7 @@ class DeletingOutputsTests(BacklogFixture):
                          (50, 2150, 1800, None))
 
     def test_a_stock_line_on_an_existing_row_is_put_back(self):
+        InventoryItem.objects.filter(pk=self.stock.pk).update(stock_counted_at=None)
         entry = self.claimed(type='stock_list')
         client = client_for(self.typist)
         response = client.post(f'/backlog-work/{entry.id}/inventory/',
@@ -591,12 +598,12 @@ class DeletingOutputsTests(BacklogFixture):
         output = response.json()['output']
         self.assertFalse(output['created'])
         row = InventoryItem.objects.get(pk=self.stock.pk)
-        self.assertEqual((row.quantity_on_hand, str(row.stock_counted_at)), (42, '2026-10-01'))
+        self.assertEqual((row.quantity_on_hand, str(local_day(row.stock_counted_at))), (42, '2026-10-01'))
         # The response never shows the stock that was there before.
         self.assertNotIn('50', str(output))
         client.delete(f'/backlog-work/{entry.id}/outputs/{output["id"]}/')
         row.refresh_from_db()
-        self.assertEqual((row.quantity_on_hand, row.stock_counted_at), (50, None))
+        self.assertEqual((row.quantity_on_hand, local_day(row.stock_counted_at)), (50, None))
 
     def test_only_invoices_and_stock_lists_are_uploaded(self):
         """Product and price lists are not taken, for now."""
@@ -828,7 +835,8 @@ class StockCountTests(BacklogFixture):
     def setUp(self):
         self.today = timezone.localdate()
         self.counted = self.today - timedelta(days=10)
-        InventoryItem.objects.filter(pk=self.stock.pk).update(stock_counted_at=self.counted)
+        # A count typed in for that day: 15:00 then (root/moments.py).
+        InventoryItem.objects.filter(pk=self.stock.pk).update(stock_counted_at=new_moment(self.counted))
 
     def sale(self, day, quantity=3):
         client = client_for(self.owner)
@@ -888,7 +896,7 @@ class StockCountTests(BacklogFixture):
         owner.patch(f'/inventory/{self.business.inventory_glance.id}/items/{self.stock.id}/',
                     {'quantity': 45, 'quantity_on_hand': 45}, format='json')
         row = InventoryItem.objects.get(pk=self.stock.pk)
-        self.assertEqual((row.quantity_on_hand, row.stock_counted_at), (45, self.today))
+        self.assertEqual((row.quantity_on_hand, local_day(row.stock_counted_at)), (45, self.today))
         line = invoice.invoice_items.get()
         response = owner.post(f'/sales-invoices/{invoice.id}/update-with-items/', {
             'customer': self.customer.id, 'notes': 'edited', 'invoice_number': invoice.invoice_number,
@@ -903,7 +911,7 @@ class StockCountTests(BacklogFixture):
         client_for(self.owner).patch(
             f'/inventory/{self.business.inventory_glance.id}/items/{self.stock.id}/',
             {'unit_price': 9999}, format='json')
-        self.assertEqual(InventoryItem.objects.get(pk=self.stock.pk).stock_counted_at, self.counted)
+        self.assertEqual(local_day(InventoryItem.objects.get(pk=self.stock.pk).stock_counted_at), self.counted)
 
     def test_a_return_before_the_count_adds_nothing(self):
         invoice = self.sale(self.today)
@@ -1101,6 +1109,8 @@ class CountDateTests(BacklogFixture):
         self.yesterday = self.today - timedelta(days=1)
         self.owner_client = client_for(self.owner)
         self.url = f'/inventory/{self.business.inventory_glance.id}/items/{self.stock.id}/'
+        # These start from a row never counted.
+        InventoryItem.objects.filter(pk=self.stock.pk).update(stock_counted_at=None)
 
     def sale(self, day, quantity):
         when = timezone.make_aware(timezone.datetime(day.year, day.month, day.day, 12, 0))
@@ -1119,17 +1129,15 @@ class CountDateTests(BacklogFixture):
             format='json')
         self.assertEqual(response.status_code, 201, response.content)
 
-    def count(self, quantity, day=None, carry=None):
+    def count(self, quantity, day=None):
         body = {'quantity': quantity, 'quantity_on_hand': quantity}
         if day is not None:
             body['stock_counted_at'] = day.isoformat()
-        if carry is not None:
-            body['carry_forward'] = carry
         return self.owner_client.patch(self.url, body, format='json')
 
     def row(self):
         row = InventoryItem.objects.get(pk=self.stock.pk)
-        return row.quantity_on_hand, row.quantity, row.stock_counted_at
+        return row.quantity_on_hand, row.quantity, local_day(row.stock_counted_at)
 
     # -- the two safeguards -------------------------------------------------
 
@@ -1139,13 +1147,16 @@ class CountDateTests(BacklogFixture):
         self.assertIn('stock_counted_at', response.json())
         self.assertEqual(self.row(), (50, 50, None))
 
-    def test_the_date_cannot_move_without_a_new_quantity(self):
+    def test_a_new_date_alone_is_a_count(self):
+        # Any figure, any date (plans/stock-count-fixes.md 4.3).
         response = self.owner_client.patch(
             self.url, {'stock_counted_at': self.yesterday.isoformat()}, format='json')
-        self.assertEqual(response.status_code, 400)
-        # Re-sending the same figure is not a new count either.
-        self.assertEqual(self.count(50, self.yesterday).status_code, 400)
-        self.assertEqual(self.row(), (50, 50, None))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.row(), (50, 50, self.yesterday))
+        # The same figure and date again is no new count.
+        self.assertEqual(self.count(50, self.yesterday).status_code, 200)
+        self.assertEqual(
+            InventoryCostEntry.objects.filter(inventory_item=self.stock, entry_type='count').count(), 1)
 
     def test_a_count_on_create_needs_a_quantity_and_no_future_date(self):
         other = ProductVariant.objects.create(base=self.paint, name='Off White', sku='BL-2')
@@ -1167,34 +1178,34 @@ class CountDateTests(BacklogFixture):
 
     # -- a count typed in after the day it was taken ------------------------
 
-    def test_a_backdated_count_without_carry_forward_saves_the_typed_figure(self):
-        self.sale(self.today, 5)
-        self.assertEqual(self.row()[0], 45)
-        response = self.count(80, self.yesterday, carry=False)
+    def test_a_count_older_than_the_latest_changes_nothing_but_the_history(self):
+        self.count(80, self.yesterday)
+        response = self.count(60, self.yesterday - timedelta(days=1))
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self.row(), (80, 80, self.yesterday))
 
-    def test_carry_forward_takes_off_what_was_sold_since(self):
+    def test_a_backdated_count_takes_off_what_was_sold_since(self):
         self.sale(self.today, 5)
-        response = self.count(80, self.yesterday, carry=True)
+        self.assertEqual(self.row()[0], 45)
+        response = self.count(80, self.yesterday)
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self.row(), (75, 75, self.yesterday))
 
-    def test_carry_forward_adds_what_was_received_since(self):
+    def test_a_backdated_count_adds_what_was_received_since(self):
         self.purchase(self.today, 7)
         self.sale(self.today, 2)
-        self.count(80, self.yesterday, carry=True)
+        self.count(80, self.yesterday)
         self.assertEqual(self.row()[0], 85)
 
     def test_a_line_dated_on_the_count_day_is_already_in_the_count(self):
         self.sale(self.yesterday, 4)
         self.sale(self.today, 3)
-        self.count(80, self.yesterday, carry=True)
+        self.count(80, self.yesterday)
         self.assertEqual(self.row()[0], 77)
 
-    def test_carry_forward_does_nothing_for_a_count_dated_today(self):
+    def test_a_count_dated_today_takes_in_nothing(self):
         self.sale(self.today, 5)
-        self.count(80, self.today, carry=True)
+        self.count(80, self.today)
         self.assertEqual(self.row(), (80, 80, self.today))
 
     def test_after_a_backdated_count_later_lines_move_stock_once(self):
@@ -1225,7 +1236,7 @@ class CountDateTests(BacklogFixture):
             'product': other.id, 'quantity': 5, 'quantity_on_hand': 5,
             'stock_counted_at': self.yesterday.isoformat()}, format='json')
         self.assertEqual(response.status_code, 201, response.content)
-        self.assertEqual(InventoryItem.objects.get(product=other).stock_counted_at, self.yesterday)
+        self.assertEqual(local_day(InventoryItem.objects.get(product=other).stock_counted_at), self.yesterday)
 
 
 class DerivedStockFieldsTests(BacklogFixture):
@@ -1238,6 +1249,8 @@ class DerivedStockFieldsTests(BacklogFixture):
         self.owner_client = client_for(self.owner)
         self.items_url = f'/inventory/{self.business.inventory_glance.id}/items/'
         self.url = f'{self.items_url}{self.stock.id}/'
+        # These start from a row never counted.
+        InventoryItem.objects.filter(pk=self.stock.pk).update(stock_counted_at=None)
 
     def row(self, pk=None):
         row = InventoryItem.objects.get(pk=pk or self.stock.pk)
@@ -1253,7 +1266,7 @@ class DerivedStockFieldsTests(BacklogFixture):
         self.assertEqual(response.status_code, 201, response.content)
         row = InventoryItem.objects.get(product=variant)
         self.assertEqual(self.row(row.pk), (12, 12, 0))
-        self.assertEqual(row.stock_counted_at, timezone.localdate())
+        self.assertEqual(local_day(row.stock_counted_at), timezone.localdate())
 
     def test_create_ignores_on_hand_and_reserved_from_the_client(self):
         variant = self.new_variant('DS-2')
@@ -1317,3 +1330,109 @@ class DerivedStockFieldsTests(BacklogFixture):
         response = self.owner_client.post(f'/sales-invoices/{sale.id}/cancel/')
         self.assertIn(response.status_code, (200, 204), response.content)
         self.assertEqual(self.row(), (60, 60, 0))
+
+
+class StockRowRequiredTests(BacklogFixture):
+    """
+    Phase D (plans/stock-count-fixes.md 7, problem 8, Q7): a backlog bill
+    takes only items with a stock row and a count date. The shop adds or
+    counts an item on request, never from the backlog.
+    """
+
+    def setUp(self):
+        self.client = client_for(self.typist)
+        self.primer = ProductVariant.objects.create(base=self.paint, name='Primer X', sku='BL-PX')
+
+    def sale(self, variant, day=None):
+        entry = self.claimed()
+        payload = {**self.sale_payload(),
+                   'items': [{'product_id': variant.id, 'quantity': 3, 'unit_price': 900}]}
+        if day:
+            payload['date_issued'] = day.isoformat()
+        return entry, payload, self.client.post(f'/backlog-work/{entry.id}/sales-invoice/', payload,
+                                                format='json')
+
+    def purchase(self, variant):
+        # The second entry person: the typist may have a sales page open.
+        entry = self.claimed(user=self.second, type='purchase_invoice')
+        payload = {'invoice_number': 'P-PX', 'supplier': self.supplier.id, 'status': 'R',
+                   'date_issued': timezone.now().isoformat(),
+                   'items': [{'product_id': variant.id, 'quantity': 10, 'unit_cost': 500}]}
+        return client_for(self.second).post(f'/backlog-work/{entry.id}/purchase-invoice/', payload,
+                                            format='json')
+
+    def add_to_stock(self, variant, day):
+        """What the shop does on Create Inventory Item: the item at 0, counted."""
+        response = client_for(self.owner).post(f'/inventory/{self.business.inventory_glance.id}/items/', {
+            'product': variant.id, 'quantity': 0, 'unit_cost': 500, 'unit_price': 900,
+            'stock_counted_at': day.isoformat()}, format='json')
+        self.assertEqual(response.status_code, 201, response.content)
+        return InventoryItem.objects.get(product=variant)
+
+    def test_a_sale_of_an_item_not_in_stock_is_refused(self):
+        _, _, response = self.sale(self.primer)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()['items'],
+                         ["Weather Emulsion (Primer X) isn't in stock. "
+                          "Ask someone with Inventory access to add it."])
+        self.assertFalse(SalesInvoice.objects.filter(invoice_items__product=self.primer).exists())
+        self.assertFalse(InventoryItem.objects.filter(product=self.primer).exists())
+
+    def test_a_purchase_of_an_item_not_in_stock_is_refused(self):
+        response = self.purchase(self.primer)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("isn't in stock", response.json()['items'][0])
+        self.assertFalse(InventoryItem.objects.filter(product=self.primer).exists())
+
+    def test_an_item_with_no_count_date_is_refused(self):
+        InventoryItem.objects.filter(pk=self.stock.pk).update(stock_counted_at=None)
+        _, _, response = self.sale(self.white)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()['items'],
+                         ['Weather Emulsion (Sweet White) has no count date. '
+                          'Ask someone with Inventory access to count it.'])
+        response = self.purchase(self.white)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(InventoryItem.objects.get(pk=self.stock.pk).quantity_on_hand, 50)
+
+    def test_saving_a_bill_again_is_refused_once_its_item_has_no_count_date(self):
+        entry, payload, response = self.sale(self.white)
+        self.assertEqual(response.status_code, 201, response.content)
+        output = response.json()['output']
+        InventoryItem.objects.filter(pk=self.stock.pk).update(stock_counted_at=None)
+        response = self.client.put(f'/backlog-work/{entry.id}/outputs/{output["id"]}/', payload,
+                                   format='json')
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn('has no count date', response.json()['items'][0])
+
+    def test_once_added_an_old_bill_is_held_back_and_an_edit_moves_nothing(self):
+        """The 22 Dec example: Primer X added at 0 and counted today; a bill
+        from 1 Dec with 3 tins moves nothing, then or when saved again."""
+        today = timezone.localdate()
+        row = self.add_to_stock(self.primer, today)
+        entry, payload, response = self.sale(self.primer, day=today - timedelta(days=21))
+        self.assertEqual(response.status_code, 201, response.content)
+        row.refresh_from_db()
+        self.assertEqual(row.quantity_on_hand, 0)
+        output = response.json()['output']
+        payload['notes'] = 'Phone number fixed'
+        response = self.client.put(f'/backlog-work/{entry.id}/outputs/{output["id"]}/', payload,
+                                   format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        row.refresh_from_db()
+        self.assertEqual(row.quantity_on_hand, 0)
+
+    def test_the_invoice_picker_marks_what_cannot_be_picked(self):
+        other = ProductVariant.objects.create(base=self.paint, name='Off White', sku='BL-OW')
+        InventoryItem.objects.create(business=self.business, inventory=self.business.inventory_glance,
+                                     product=other, quantity=0, quantity_on_hand=0)
+        found = {row['label']: row for row in self.client.get(
+            '/backlog-work/lookup/variants/', {'q': 'emulsion', 'rows': '1', 'all': '1'}).json()}
+        self.assertEqual(found['Weather Emulsion (Primer X)']['stock_row'], 'none')
+        self.assertEqual(found['Weather Emulsion (Off White)']['stock_row'], 'uncounted')
+        self.assertNotIn('stock_row', found['Weather Emulsion (Sweet White)'])
+        # Never a figure.
+        self.assertNotIn('50', str(found))
+        # A stock page's picker says nothing about it: a stock line makes the row.
+        plain = self.client.get('/backlog-work/lookup/variants/', {'q': 'emulsion', 'all': '1'}).json()
+        self.assertTrue(all('stock_row' not in row for row in plain))
