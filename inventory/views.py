@@ -1,3 +1,4 @@
+import re
 from datetime import date
 
 from django.db.models import Count, ProtectedError, Sum
@@ -10,8 +11,10 @@ from rest_framework.filters import SearchFilter
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import status
 from root.utils import get_active_business
-from root.models import BaseQuerySet, ProductVariant
-from .locations import default_location, default_movements_after
+from root.models import BaseQuerySet, Location, ProductVariant
+from root.moments import local_day, new_moment
+from .count_history import count_list, delete_count, has_inventory_access, preview_count_delete
+from .locations import LocationStockError, default_location, default_movements_after
 from .filters import InventoryItemFilter, StockTransferFilter
 from .costing import SAME_DAY_ORDER as COST_ORDER
 from .models import Inventory, InventoryCostEntry, InventoryItem, StockTransfer
@@ -22,13 +25,30 @@ from .serializers import SimpleStockTransferSerializer, StockTransferSerializer,
 ON_A_TRANSFER = ('This stock appears on a stock transfer. Delete those transfers first, '
                  'then the stock row.')
 
+# A location count's saved text names the location as it was then:
+# "Counted at Branch 2: 4 to 6" or "Counted at Branch 2: 6, before the
+# latest count there (...)". The name shown is the location's current one,
+# through its link; the saved name only once the link is empty.
+COUNTED_AT = re.compile(
+    r'^Counted at .+?: (?=-?\d+ to -?\d+$|-?\d+, before the latest count there)')
+
+
+def entry_reference(entry):
+    if entry.entry_type == 'location_count' and entry.location_id:
+        return COUNTED_AT.sub(lambda _: f'Counted at {entry.location.name}: ',
+                              entry.reference, count=1)
+    return entry.reference
+
+
 def cost_entry_row(entry):
     """One cost history row for the screen. The invoice ids let the screen
-    link to the invoice; the reference keeps its number once it is gone."""
+    link to the invoice; the reference keeps its number once it is gone.
+    Its date and time are Karachi time (root/moments.py)."""
     user = entry.created_by
     return {
         'id': entry.id,
-        'date': entry.effective_date.isoformat(),
+        'date': local_day(entry.effective_date).isoformat(),
+        'time': timezone.localtime(entry.effective_date).strftime('%H:%M'),
         'type': entry.entry_type,
         'label': entry.get_entry_type_display(),
         'quantity': entry.quantity,
@@ -36,7 +56,7 @@ def cost_entry_row(entry):
         'previous_cost': entry.previous_cost,
         'quantity_after': entry.quantity_after,
         'average_after': entry.average_after,
-        'reference': entry.reference,
+        'reference': entry_reference(entry),
         'purchase_invoice': getattr(entry.purchase_invoice_item, 'purchase_invoice_id', None),
         'sales_invoice': getattr(entry.sales_invoice_item, 'sales_invoice_id', None),
         'by': (user.get_full_name() or user.username) if user else None,
@@ -131,10 +151,11 @@ class InventoryItemsViewSet(ModelViewSet):
     @action(['GET'], detail=True, url_path='movements-after', url_name='movements-after')
     def movements_after(self, request, inventory_pk=None, pk=None):
         """
-        What has already moved this stock at the default location and is
-        dated after ?date= - the figures the edit screen shows for a count
-        there dated that day, which always takes them in. The save
-        recomputes them, so this is a preview only.
+        What has already moved this stock at the default location since a
+        count dated ?date= - now for today, 15:00 for an earlier day
+        (root/moments.py) - the figures the edit screen shows for it, which
+        it always takes in. The save recomputes them, so this is a preview
+        only.
         """
         business = get_active_business(request)
         if not business:
@@ -151,7 +172,7 @@ class InventoryItemsViewSet(ModelViewSet):
 
         item = self.get_object()
         try:
-            moved = default_movements_after(item, day, default_location(business.id))
+            moved = default_movements_after(item, new_moment(day), default_location(business.id))
             return Response({'date': day.isoformat(), **moved}, status=status.HTTP_200_OK)
         except Exception as error:
             print(error)
@@ -164,6 +185,8 @@ class InventoryItemsViewSet(ModelViewSet):
         The stock row's cost history, newest first (fix plan 5.4,
         inventory/costing.py). Accounting data: invisible without accounting
         access. ?offset= and ?limit= (default 50, at most 200) page it.
+        With a History cutover date (plans/stock-count-fixes.md 6.5) it
+        starts on that day; without one it shows everything.
         """
         from accounts.utils import has_accounting_access
         business = get_active_business(request)
@@ -182,18 +205,93 @@ class InventoryItemsViewSet(ModelViewSet):
                 return Response({'detail': 'Bad Request.'}, status=status.HTTP_400_BAD_REQUEST)
             entries = (
                 InventoryCostEntry.objects.filter(inventory_item=item)
-                .select_related('created_by', 'purchase_invoice_item', 'sales_invoice_item')
+                .select_related('created_by', 'purchase_invoice_item', 'sales_invoice_item', 'location')
                 .order_by('-effective_date', '-id')
             )
-            # Same day, newest first: the reverse of the walk's order.
+            cutover = item.history_cutover_date
+            if cutover:
+                entries = entries.filter(effective_date__date__gte=cutover)
+            # Same moment, newest first: the reverse of the walk's order.
             rows = sorted(entries, key=lambda e: (e.effective_date, COST_ORDER[e.entry_type], e.id),
                           reverse=True)
             page = rows[offset:offset + limit]
             return Response({
                 'count': len(rows),
+                'cutover': cutover.isoformat() if cutover else None,
                 'average_cost': item.unit_cost,
                 'results': [cost_entry_row(e) for e in page],
             }, status=status.HTTP_200_OK)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    def _count_item(self, request):
+        """The business and the stock row for a count history call, or the
+        error to answer with."""
+        business = get_active_business(request)
+        if not business:
+            return None, None, Response({'detail': 'No active business exists. Please contact admin.'},
+                                        status=status.HTTP_400_BAD_REQUEST)
+        return business, self.get_object(), None
+
+    @action(['GET'], detail=True, url_path='counts', url_name='counts')
+    def counts(self, request, inventory_pk=None, pk=None):
+        """
+        The counts of this stock row at one location, newest first (plans/
+        stock-count-fixes.md 6.4): ?location=<id>, the default without it.
+        For anyone who can open the item.
+        """
+        business, item, error = self._count_item(request)
+        if error:
+            return error
+        location = None
+        if request.query_params.get('location'):
+            location = Location.objects.filter(
+                business_id=business.id, pk=request.query_params['location']).first()
+            if location is None:
+                return Response({'detail': 'Not Found'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            return Response({'results': count_list(item, location)}, status=status.HTTP_200_OK)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(['POST'], detail=True, url_path=r'counts/(?P<entry_id>\d+)/delete-preview',
+            url_name='count-delete-preview')
+    def count_delete_preview(self, request, inventory_pk=None, pk=None, entry_id=None):
+        """What deleting one count would do: the stock before and after, and
+        the held-back lines that would start moving stock."""
+        business, item, error = self._count_item(request)
+        if error:
+            return error
+        if not has_inventory_access(request, business, 'edit'):
+            return Response({'detail': 'You do not have permission to edit inventory.'},
+                            status=status.HTTP_403_FORBIDDEN)
+        try:
+            return Response(preview_count_delete(item.pk, int(entry_id)), status=status.HTTP_200_OK)
+        except LocationStockError as refused:
+            return Response({'detail': str(refused)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as error:
+            print(error)
+            return Response({'detail': 'Internal Server Error.'},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(['DELETE'], detail=True, url_path=r'counts/(?P<entry_id>\d+)', url_name='count')
+    def count_delete(self, request, inventory_pk=None, pk=None, entry_id=None):
+        """Delete one wrong count (6.4). Needs Inventory edit permission."""
+        business, item, error = self._count_item(request)
+        if error:
+            return error
+        if not has_inventory_access(request, business, 'edit'):
+            return Response({'detail': 'You do not have permission to edit inventory.'},
+                            status=status.HTTP_403_FORBIDDEN)
+        try:
+            delete_count(item.pk, int(entry_id))
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        except LocationStockError as refused:
+            return Response({'detail': str(refused)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as error:
             print(error)
             return Response({'detail': 'Internal Server Error.'},

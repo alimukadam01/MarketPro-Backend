@@ -8,6 +8,7 @@ from rest_framework import serializers
 from projects.models import ProjectPurchaseInvoice, ProjectSalesInvoice
 from core.serializers import SimpleUserSerializer
 from accounts.models import MoneyAccount
+from root.moments import DayField
 from root.utils import local_date
 from inventory.costing import money2
 from root.models import Customer, Location, ProductVariant
@@ -1505,7 +1506,8 @@ class ReturnedItemCreateUpdateSerializer(serializers.ModelSerializer):
     customer = serializers.PrimaryKeyRelatedField(
         queryset=Customer.objects.none(), required=False, allow_null=True)
     quantity = serializers.IntegerField(min_value=1)
-    return_date = serializers.DateField(required=False)
+    # A time shown and taken as its Karachi date (root/moments.py).
+    return_date = DayField(required=False)
     unit_price = serializers.FloatField(required=False, allow_null=True, min_value=0)
     # The Cash given back switch and the account the cash left.
     cash_back = serializers.BooleanField(write_only=True, required=False, default=False)
@@ -1625,8 +1627,11 @@ class ReturnedItemCreateUpdateSerializer(serializers.ModelSerializer):
         attrs.pop('cash_back', None)
         attrs.pop('account', None)
 
+        # return_date is a time sent as a date (root/moments.py): its date
+        # is what can change.
         changes = {name for name, value in attrs.items()
-                   if getattr(instance, name) != value}
+                   if (local_date(getattr(instance, name)) if name == 'return_date'
+                       else getattr(instance, name)) != value}
         if instance.is_returned:
             locked = changes - set(self.AFTER_RETURNED)
             if locked:

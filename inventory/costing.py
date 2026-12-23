@@ -3,8 +3,9 @@ Weighted-average cost, rebuilt from the invoices (fix plan 5.4,
 plans/inventory-costing.md Revision 2).
 
 Each stock row (one per product per business) has a cost history: a walk of
-every event that moved or priced it, in date order. The walk is derived from
-the invoices, so it is rebuilt whenever one of them changes:
+every event that moved or priced it, in time order (each is a time since
+plans/stock-count-fixes.md Phase C: root/moments.py). The walk is derived
+from the invoices, so it is rebuilt whenever one of them changes:
 
     opening   a starting cost for stock no purchase explains     (anchor)
     purchase  units in at their cost, tax included               (derived)
@@ -26,9 +27,10 @@ the invoices, so it is rebuilt whenever one of them changes:
 Anchors are what a person did; they are kept and only their figures are
 refreshed. Derived rows are deleted and written again on every rebuild.
 
-Same day: opening, purchases, returns, sales, write-offs, location counts,
-adjustments, then counts and edits. The
-average is never rounded while it is worked out; what is stored (the stock
+At the same moment (back-dated records all sit at 15:00): opening,
+purchases, returns, sales, write-offs, location counts, adjustments, then
+counts and edits - so a count tied with a line has it in, as the stock rule
+holds the line back (sales/stock_rule.py). The average is never rounded while it is worked out; what is stored (the stock
 row's unit_cost, each sale line's unit_cost_at_sale and the history rows)
 is rounded to 2 decimals, half up.
 
@@ -61,10 +63,6 @@ def money2(value):
     if value is None:
         return None
     return float(Decimal(str(value)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
-
-
-def local_day(value):
-    return timezone.localtime(value).date() if value else None
 
 
 # ── what one purchased unit costs ────────────────────────────────────────────
@@ -104,14 +102,15 @@ def purchase_unit_cost(unit_cost, quantity, discount, tax, invoice_tax, invoice_
 
 # ── the walk ─────────────────────────────────────────────────────────────────
 
-def purchase_day(invoice):
-    """A purchase is dated by its delivery, else its invoice date - the date
-    the stock count rule judges it by (sales/stock_rule.py: line_date)."""
-    return invoice.delivery or local_day(invoice.date_issued)
+def purchase_moment(invoice):
+    """A purchase is timed by its delivery, else its invoice date - the time
+    the stock count rule judges it by (sales/stock_rule.py: line_moment)."""
+    return invoice.delivery or invoice.date_issued
 
 
 def gather_events(M, item):
-    """Every event of this stock row as (day, kind, payload, id), unsorted."""
+    """Every event of this stock row as (moment, kind, payload, id),
+    unsorted."""
     business_id, product_id = item.business_id, item.product_id
     events = []
 
@@ -140,7 +139,7 @@ def gather_events(M, item):
             continue
         cost = purchase_unit_cost(line.unit_cost, line.quantity, line.discount,
                                   getattr(line, 'tax', None), invoice.tax, invoice.sub_total)
-        events.append((purchase_day(invoice), 'purchase', (line, units, cost), line.pk))
+        events.append((purchase_moment(invoice), 'purchase', (line, units, cost), line.pk))
 
     sales = (
         M.SalesInvoiceItem.objects
@@ -149,7 +148,7 @@ def gather_events(M, item):
         .select_related('sales_invoice')
     )
     for line in sales:
-        events.append((local_day(line.sales_invoice.date_issued), 'sale', line, line.pk))
+        events.append((line.sales_invoice.date_issued, 'sale', line, line.pk))
 
     # Restocked returns, on their return date (for a return saved before the
     # release, the day it was typed, which migration 0040 copied there). A
@@ -409,35 +408,35 @@ class CostRebuildMiddleware:
 def count_quantity(M, item):
     """
     What the last stock count found, worked back from today's quantity: the
-    units dated after the count that moved this stock since (as
+    units after the count that moved this stock since (as
     sales.stock_rule.movements_after reads them) are taken off again.
     """
-    day = item.stock_counted_at
+    moment = item.stock_counted_at
     sold = sum(
         d.quantity for d in M.SalesInvoiceItemDeduction.objects
         .filter(sales_invoice__business_id=item.business_id,
                 sales_invoice_item__product_id=item.product_id)
         .select_related('sales_invoice')
-        if local_day(d.sales_invoice.date_issued) > day)
+        if d.sales_invoice.date_issued > moment)
     received = sum(
         r.quantity for r in M.PurchaseInvoiceItemRestock.objects
         .filter(purchase_invoice__business_id=item.business_id,
                 purchase_invoice_item__product_id=item.product_id)
         .select_related('purchase_invoice')
-        if purchase_day(r.purchase_invoice) > day)
+        if purchase_moment(r.purchase_invoice) > moment)
     returned = sum(
         r.quantity for r in M.ReturnedItem.objects
         .filter(business_id=item.business_id, return_type='to_inventory',
                 product_id=item.product_id)
-        if r.return_date > day)
+        if r.return_date > moment)
     return item.quantity - (received + returned - sold)
 
 
 def first_movement(M, item):
-    days = [e[0] for e in gather_events(M, item)]
+    moments = [e[0] for e in gather_events(M, item)]
     if item.stock_counted_at:
-        days.append(item.stock_counted_at)
-    return min(days) if days else timezone.localdate()
+        moments.append(item.stock_counted_at)
+    return min(moments) if moments else timezone.now()
 
 
 GO_LIVE_REFERENCE = 'Cost before 5.4'

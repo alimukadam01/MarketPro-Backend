@@ -13,13 +13,14 @@ in restockOnCancel.
 The count guard: for each item, a record issued at or before that item's
 latest stock count moves nothing - the count already shows it. It is judged
 as the stock rule judges lines (sales/stock_rule.py: stock_applies, and
-return_applies for returns). Counts carry no time yet (plan Phase C), so a
-record on the count's own date moves nothing.
+return_applies for returns), by time since plan Phase C: a record issued
+after the count's time moves stock even on the count's day; one tied with it
+(back-dated records sit at 15:00) moves nothing.
 
 No delete takes an item below 0 (its total across locations). Ticking "Do
 not restock" / "Do not take out of stock" (`keep`) leaves stock as it is and
-records a "Stock adjusted" row on the delete day instead, so the cost
-history still ends on the stock figure:
+records a "Stock adjusted" row at the time of the delete instead, so the
+cost history still ends on the stock figure:
 
     a kept sale       -units, at the average (the average stays)
     a kept return     +units, at the average
@@ -113,7 +114,7 @@ def _stock_rows(business_id, product_ids, lock=False):
 
 
 def _counted(business_id, product_ids):
-    """Each product's latest count date (None: never counted)."""
+    """Each product's latest count time (None: never counted)."""
     return dict(InventoryItem.objects
                 .filter(business_id=business_id, product_id__in=product_ids)
                 .values_list('product_id', 'stock_counted_at'))
@@ -131,8 +132,8 @@ def _plan_returns(plan, returns, counted):
         product_id = _return_product(returned)
         if returned.return_type != 'to_inventory' or returned.quantity <= 0 or product_id is None:
             continue
-        day = counted.get(product_id)
-        if day is not None and returned.return_date <= day:
+        moment = counted.get(product_id)
+        if moment is not None and returned.return_date <= moment:
             continue  # the count already has it back
         plan.moves.append(Move(product_id, -returned.quantity, None, f'return #{returned.pk}'))
 
@@ -207,12 +208,12 @@ def carry_out(plan, keep=False):
             # update_fields: a delete is not a stock count (inventory/signals.py).
             row.save(update_fields=['quantity', 'quantity_on_hand', 'updated_at'])
         return
-    today = timezone.localdate()
+    now = timezone.now()
     actor = audit_context.actor()
     InventoryCostEntry.objects.bulk_create([
         InventoryCostEntry(
             business_id=plan.business_id, inventory_item=rows[move.product_id],
-            entry_type='adjustment', effective_date=today, quantity=-move.units,
+            entry_type='adjustment', effective_date=now, quantity=-move.units,
             unit_cost=money2(move.cost) if move.cost is not None else None,
             reference=f'Deleted {move.reference}, stock left as it was',
             created_by=actor)

@@ -8,6 +8,7 @@ from django.conf import settings
 from django.utils import timezone
 from root.utils import generateTransactionId, local_date
 from root.models import Business, BusinessConfig, Customer, BaseItem, Supplier, Location, BaseQuerySet
+from root.moments import IssuedMomentField, MomentField, local_day
 from audit.helpers import audited_update
 from audit.context import automatic
 from inventory.costing import money2
@@ -325,7 +326,10 @@ class SalesInvoice(SettledInvoiceMixin, models.Model):
     customer = models.ForeignKey(
         Customer, models.CASCADE, related_name='sale_invoices')
     # Editable, so a sale entered a day late can carry the day it happened.
-    date_issued = models.DateTimeField(default=timezone.now)
+    # The screens send a date; the time follows the owner's rule
+    # (root/moments.py): now for today, 15:00 for another day, its first
+    # time kept when the date is edited.
+    date_issued = IssuedMomentField(default=timezone.now)
     date_due = models.DateField(null=True, blank=True)
     # 'D' as a plain string. This read SALES_INVOICE_STATUS_CHOICES[2], which
     # is the whole ("O", "OVERDUE") tuple rather than a code - and once SENT
@@ -887,7 +891,8 @@ class PurchaseInvoice(SettledInvoiceMixin, models.Model):
     # Editable, so a purchase entered a day late can carry the day it happened.
     # created_at cannot do this job: it is auto_now_add, so a quarterly purchase
     # target would count a late-entered invoice in the wrong quarter for good.
-    date_issued = models.DateTimeField(default=timezone.now)
+    # Its time follows the owner's rule, as a sale's does (root/moments.py).
+    date_issued = IssuedMomentField(default=timezone.now)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     date_due = models.DateField(null=True, blank=True)
@@ -902,7 +907,9 @@ class PurchaseInvoice(SettledInvoiceMixin, models.Model):
     sub_total = models.FloatField(null=True, blank=True)
     total = models.FloatField(null=True, blank=True)
     goods_received = models.IntegerField(null=True, blank=True)
-    delivery = models.DateField(null=True, blank=True)
+    # When the goods arrived (root/moments.py); the stock rule judges the
+    # purchase by it when there is one.
+    delivery = MomentField(null=True, blank=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, models.DO_NOTHING, related_name='created_purchase_invoices')
     notes = models.TextField(null=True, blank=True)
@@ -1323,9 +1330,9 @@ class ReturnedItem(models.Model):
     customer = models.ForeignKey(
         Customer, models.CASCADE,
         related_name='returns', null=True, blank=True)
-    # The day the goods came back. The khaata, profit and the cost walk all
-    # read it; created_at is only when it was typed.
-    return_date = models.DateField(default=timezone.localdate)
+    # When the goods came back (root/moments.py). The khaata, profit and the
+    # cost walk all read it; created_at is only when it was typed.
+    return_date = MomentField(default=timezone.now)
     # Per unit, without tax (owner, 4 Dec): the line's price after its own
     # and the invoice's discount, or the price entered for a return with no
     # invoice. 2 dp. Empty on a return saved before the release, whose value
@@ -1376,7 +1383,7 @@ class ReturnedItem(models.Model):
         name = f"{product.base.name} ({product.name})" if product else "a product"
         source = (f" from Invoice {self.invoice_item.sales_invoice.invoice_number}"
                   if self.invoice_item else "")
-        return f"Return for {name}{source} on {self.return_date}"
+        return f"Return for {name}{source} on {local_day(self.return_date)}"
 
 
 

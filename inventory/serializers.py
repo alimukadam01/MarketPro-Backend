@@ -3,6 +3,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from root.serializers import BaseItemSerializer, ProductVariantSerializer, SimpleProductVariantSerializer
 from root.models import Location
+from root.moments import DayField, local_day, new_moment
 from root.search.labels import product_label
 from .models import Inventory, InventoryItem, LocationStock, StockTransfer, StockTransferItem
 from .signals import record_history_count
@@ -17,7 +18,9 @@ class InventoryItemSerializer(BaseItemSerializer):
     unit_price = serializers.FloatField()
     reorder_level = serializers.IntegerField()
     last_transaction = serializers.CharField(read_only=True)
-    stock_counted_at = serializers.DateField(read_only=True)
+    # The count's time, shown as its Karachi date (root/moments.py).
+    stock_counted_at = DayField(read_only=True)
+    history_cutover_date = serializers.DateField(read_only=True)
     restock_needed = serializers.SerializerMethodField()
 
     def get_restock_needed(self, obj: InventoryItem):
@@ -38,7 +41,8 @@ class InventoryItemDetailSerializer(InventoryItemSerializer):
 
     def get_locations(self, obj):
         from .locations import location_rows
-        return location_rows(obj)
+        # Each count's time as its Karachi date, as the form shows it.
+        return [{**row, 'counted_at': local_day(row['counted_at'])} for row in location_rows(obj)]
 
 
 class LocationCountSerializer(serializers.Serializer):
@@ -74,11 +78,12 @@ def read_location_counts(business_id, rows):
 
 
 def stamp_count(values, quantity_set):
-    """A person typing a quantity has counted the stock (§8): date the count
-    today, unless the date was given (an import, or a count typed in after
-    the day it was taken)."""
-    if quantity_set and not values.get('stock_counted_at'):
-        values['stock_counted_at'] = timezone.localdate()
+    """A person typing a quantity has counted the stock (§8): the count is
+    timed now, or at 15:00 on the day given (an import, or a count typed in
+    after the day it was taken: root/moments.py)."""
+    if quantity_set:
+        values['stock_counted_at'] = new_moment(
+            local_day(values.get('stock_counted_at')) or timezone.localdate())
     return values
 
 
@@ -119,6 +124,15 @@ def validate_count_date(value):
     return value
 
 
+def validate_cutover_date(value):
+    """The history cutover date can be today or earlier, never later: a
+    future one would hide the whole cost history until that day."""
+    if value and value > timezone.localdate():
+        raise serializers.ValidationError(
+            'The history cutover date cannot be in the future.')
+    return value
+
+
 class InventoryItemCreateSerializer(serializers.ModelSerializer):
     """
     `locations` (the form): what is at each location and when it was
@@ -131,6 +145,9 @@ class InventoryItemCreateSerializer(serializers.ModelSerializer):
 
     def validate_stock_counted_at(self, value):
         return validate_count_date(value)
+
+    def validate_history_cutover_date(self, value):
+        return validate_cutover_date(value)
 
     def validate(self, attrs):
         if 'locations' in attrs:
@@ -154,29 +171,35 @@ class InventoryItemCreateSerializer(serializers.ModelSerializer):
         values = dict(validated_data)
         counts = values.pop('locations', None)
         others = []
+        typed = None
         if counts is not None:
             today = timezone.localdate()
             values['quantity'] = sum(quantity for _, quantity, _ in counts)
             values['stock_counted_at'] = next(
                 (day for location, _, day in counts if location.is_default and day), today)
-            others = [(location, quantity, day or today)
+            typed = next((quantity for location, quantity, _ in counts if location.is_default), 0)
+            others = [(location, quantity, new_moment(day or today))
                       for location, quantity, day in counts
                       if not location.is_default and quantity]
         # A new row reserves nothing, so on hand is the quantity.
         values = derive_on_hand(values)
         values = stamp_count(values, 'quantity' in values)
         with transaction.atomic():
-            item = InventoryItem.objects.create(
+            item = InventoryItem(
                 business_id = self.context['business_id'],
                 inventory_id = self.context['inventory_id'],
                 **values
             )
+            # The opening count records the total; the figure counted at the
+            # default is kept beside it for the count history (6.4).
+            item._typed_figure = typed
+            item.save()
             # Already in the total and in its opening count: only where
             # they sit is stored.
             LocationStock.objects.bulk_create([
                 LocationStock(business_id=item.business_id, inventory_item=item,
-                              location=location, quantity=quantity, counted_at=day)
-                for location, quantity, day in others])
+                              location=location, quantity=quantity, counted_at=moment)
+                for location, quantity, moment in others])
         return item
 
     class Meta:
@@ -185,6 +208,7 @@ class InventoryItemCreateSerializer(serializers.ModelSerializer):
             'id', 'product', 'quantity', 'track_code',
             'notes', 'quantity_on_hand', 'quantity_reserved',
             'unit_cost', 'unit_price', 'reorder_level', 'stock_counted_at', 'locations',
+            'history_cutover_date',
         ]
         # Returned, never taken from the client: see DERIVED_STOCK_FIELDS.
         read_only_fields = DERIVED_STOCK_FIELDS
@@ -202,9 +226,13 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
     movements_after): the count is the shelf on its day, and those came
     after it. The "include movements since" tick (carry_forward) is gone.
 
-    The latest count wins. A count dated before the stock row's current count
-    goes into the cost history only: the quantity and stock_counted_at, which
+    The latest count wins. A count before the stock row's current count goes
+    into the cost history only: the quantity and stock_counted_at, which
     decides what is held back (sales/stock_rule.py), stay as they are.
+
+    A count is a time (root/moments.py): now when dated today, 15:00 on an
+    earlier day. Each count is a new one, so a second count today is later
+    than the first rather than an edit of it.
 
     locations (the form): what is at each location and when it was counted;
     a row whose figure and date are both as they were is not a count. The
@@ -220,15 +248,18 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
         if 'quantity' in attrs and attrs['quantity'] != self.instance.quantity:
             return True
         day = attrs.get('stock_counted_at')
-        return day is not None and day != self.instance.stock_counted_at
+        return day is not None and day != local_day(self.instance.stock_counted_at)
 
-    def is_older(self, day):
-        """Dated before the stock row's current count: history only."""
+    def is_older(self, moment):
+        """Before the stock row's current count: history only."""
         counted = self.instance.stock_counted_at
-        return counted is not None and day < counted
+        return counted is not None and moment < counted
 
     def validate_stock_counted_at(self, value):
         return validate_count_date(value)
+
+    def validate_history_cutover_date(self, value):
+        return validate_cutover_date(value)
 
     def validate(self, attrs):
         if 'locations' in attrs:
@@ -248,7 +279,7 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
         changed = []
         for location, quantity, day in counts:
             now = current[location.pk]
-            if quantity != now['quantity'] or (day and day != now['counted_at']):
+            if quantity != now['quantity'] or (day and day != local_day(now['counted_at'])):
                 changed.append((location, quantity, day or timezone.localdate()))
         return changed
 
@@ -261,7 +292,6 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
                 return self.save_locations(values)
         counted = self.is_count(values)
         values.setdefault('quantity', self.instance.quantity)
-        values = stamp_count(values, counted)
         history_only = None
 
         if not counted:
@@ -269,14 +299,17 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
             # is left exactly as it was.
             values.pop('stock_counted_at', None)
             values.pop('quantity', None)
-        elif self.is_older(values['stock_counted_at']):
-            history_only = (values.pop('stock_counted_at'), values.pop('quantity'))
         else:
+            day = values.pop('stock_counted_at', None) or timezone.localdate()
+            moment = new_moment(day)
+            if self.is_older(moment):
+                history_only = (moment, values.pop('quantity'))
+        if counted and not history_only:
             typed = values['quantity']
-            if values['stock_counted_at'] < timezone.localdate():
+            values['stock_counted_at'] = moment
+            if day < timezone.localdate():
                 moved = movements_after(
-                    self.instance.business_id, self.instance.product_id,
-                    values['stock_counted_at'],
+                    self.instance.business_id, self.instance.product_id, moment,
                     counted=self.instance.stock_counted_at)
                 values['quantity'] += moved['net']
             derive_on_hand(values, self.instance.quantity_reserved)
@@ -304,8 +337,8 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
 
         and records, for the cost history, the total on its day: the
         default's figure + what the other locations held then (others_on).
-        A count at the default dated before the current count is recorded in
-        the history only.
+        A count at the default before the current count is recorded in the
+        history only. Counts are times (root/moments.py).
         """
         from .locations import count_locations, default_movements_after, others_on, stored_totals
 
@@ -316,16 +349,18 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
         history_only = None
         if at_default is not None:
             default, typed, day = at_default
-            if self.is_older(day):
-                history_only = (day, typed + others_on(item, day, default))
+            moment = new_moment(day)
+            if self.is_older(moment):
+                history_only = (moment, typed + others_on(item, moment, default), typed)
             else:
                 others_now = stored_totals(item.business_id, [item.pk]).get(item.pk, 0)
                 values['quantity'] = typed + others_now
                 if day < timezone.localdate():
-                    values['quantity'] += default_movements_after(item, day, default)['net']
-                values['stock_counted_at'] = day
+                    values['quantity'] += default_movements_after(item, moment, default)['net']
+                values['stock_counted_at'] = moment
                 derive_on_hand(values, item.quantity_reserved)
-                item._counted_figure = typed + others_on(item, day, default)
+                item._counted_figure = typed + others_on(item, moment, default)
+                item._typed_figure = typed
                 item._is_count = True
 
         for attr, value in values.items():
@@ -340,7 +375,7 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'product', 'quantity', 'quantity_on_hand', 'quantity_reserved','track_code',
             'notes', 'unit_cost', 'unit_price', 'reorder_level', 'stock_counted_at',
-            'locations',
+            'locations', 'history_cutover_date',
         ]
         # Returned, never taken from the client: see DERIVED_STOCK_FIELDS.
         read_only_fields = DERIVED_STOCK_FIELDS

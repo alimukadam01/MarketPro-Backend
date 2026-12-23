@@ -8,6 +8,7 @@ off cost of goods sold only once restocked - at the line's cost at sale, or
 at the average with no invoice. A return saved before the release keeps the
 old rule and still lowers its invoice. Run through the API, as a user would.
 """
+from root.moments import local_day
 from datetime import date
 
 from django.contrib.auth import get_user_model
@@ -146,7 +147,7 @@ class InvoiceReturnTests(ReturnsFixture):
         self.assertEqual(returned.value, 900)
         self.assertEqual(returned.customer_id, self.ali.id)
         self.assertEqual(returned.product_id, self.tin.id)
-        self.assertEqual(returned.return_date, date(2026, 5, 12))
+        self.assertEqual(local_day(returned.return_date), date(2026, 5, 12))
 
         # The khaata: a Credit on the return date.
         self.assertEqual(self.balance(), 3600)

@@ -1427,7 +1427,7 @@ class ReturnedItemsViewSet(PeriodFilterMixin, ModelViewSet):
                 .order_by('-return_date', '-id'))
 
     # The month a return happened (fix plan 6.1): its return date.
-    period_lookup = 'return_date'
+    period_lookup = 'return_date__date'
 
     @action(['GET'], detail=False, url_path='summary', url_name='summary')
     def summary(self, request):

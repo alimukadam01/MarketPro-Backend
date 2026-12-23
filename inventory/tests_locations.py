@@ -4,6 +4,7 @@ Location-wise stock (plans/location-stock.md, inventory/locations.py).
 Only non-default locations store units; the default holds the rest. Run
 through the API, as a user would.
 """
+from root.moments import local_day
 from datetime import timedelta
 
 from django.utils import timezone
@@ -317,8 +318,8 @@ class CountTests(LocationFixture):
         self.assertEqual((self.at(self.shop), self.at(self.store), item.quantity), (7, 5, 12))
         self.assertIsNone(item.stock_counted_at)   # not the stock count
         entry = InventoryCostEntry.objects.get(entry_type="location_count")
-        self.assertEqual((entry.quantity, entry.effective_date), (2, timezone.localdate()))
-        self.assertEqual(LocationStock.objects.get(location=self.store).counted_at,
+        self.assertEqual((entry.quantity, local_day(entry.effective_date)), (2, timezone.localdate()))
+        self.assertEqual(local_day(LocationStock.objects.get(location=self.store).counted_at),
                          timezone.localdate())
         self.assertEqual(self.last_quantity_after(), 12)
 
@@ -328,7 +329,7 @@ class CountTests(LocationFixture):
         self.count({self.shop: (5, None)})
         item = self.stock()
         self.assertEqual((self.at(self.shop), self.at(self.store), item.quantity), (5, 3, 8))
-        self.assertEqual(item.stock_counted_at, timezone.localdate())
+        self.assertEqual(local_day(item.stock_counted_at), timezone.localdate())
         self.assertEqual(InventoryCostEntry.objects.get(entry_type="count").quantity, 8)
 
     def test_a_late_count_at_the_default_carries_sales_and_transfers(self):
@@ -372,14 +373,14 @@ class CountTests(LocationFixture):
         day = date_before_today()
         self.count({self.store: (3, day)})
         row = LocationStock.objects.get(location=self.store)
-        self.assertEqual((row.quantity, row.counted_at), (3, day))
+        self.assertEqual((row.quantity, local_day(row.counted_at)), (3, day))
         entry = InventoryCostEntry.objects.get(entry_type="location_count")
         self.assertEqual(entry.quantity, 0)
         self.count({self.shop: (7, None)})  # nothing changed: not a count
         self.assertIsNone(self.stock().stock_counted_at)
         self.count({self.shop: (7, timezone.localdate())})
         item = self.stock()
-        self.assertEqual((item.quantity, item.stock_counted_at), (10, timezone.localdate()))
+        self.assertEqual((item.quantity, local_day(item.stock_counted_at)), (10, timezone.localdate()))
         self.assertEqual(InventoryCostEntry.objects.get(entry_type="count").quantity, 10)
         self.assertEqual(self.last_quantity_after(), 10)
 
@@ -389,7 +390,7 @@ class CountTests(LocationFixture):
         self.count({self.shop: (8, yesterday)})
         self.count({self.shop: (5, yesterday - timedelta(days=1))})
         item = self.stock()
-        self.assertEqual((item.quantity, item.stock_counted_at), (8, yesterday))
+        self.assertEqual((item.quantity, local_day(item.stock_counted_at)), (8, yesterday))
         self.assertEqual(InventoryCostEntry.objects.filter(entry_type="count").count(), 2)
         self.assertEqual(self.last_quantity_after(), 8)
 
@@ -430,7 +431,7 @@ class CountTests(LocationFixture):
         }, format="json")
         self.assertEqual(response.status_code, 201, response.content)
         item = self.stock(self.other)
-        self.assertEqual((item.quantity, item.stock_counted_at), (8, counted))
+        self.assertEqual((item.quantity, local_day(item.stock_counted_at)), (8, counted))
         self.assertEqual((self.at(self.shop, self.other), self.at(self.store, self.other),
                           self.at(self.godown, self.other)), (5, 3, 0))
         self.assertEqual(InventoryCostEntry.objects.get(inventory_item=item, entry_type="count")
