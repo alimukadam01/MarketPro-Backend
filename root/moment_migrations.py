@@ -89,6 +89,24 @@ def backdated(fields, stored):
     return run
 
 
+def checks_now(apps, schema_editor):
+    """A RunPython step: on PostgreSQL, run the foreign-key checks the data
+    steps left waiting, now instead of at commit.
+
+    Changing a column's type rewrites every row of its table inside the
+    migration's transaction, so each later UPDATE of those rows queues a
+    deferred foreign-key check (PostgreSQL always checks rows its own
+    transaction wrote). The indexes Django adds when the migration ends, and
+    any ALTER TABLE, are refused while checks wait: "cannot CREATE INDEX ...
+    because it has pending trigger events" (production, 23 Dec 2026).
+    SET CONSTRAINTS ALL IMMEDIATE runs the waiting checks at once; the
+    setting ends with the migration's transaction."""
+    if schema_editor.connection.vendor != 'postgresql':
+        return
+    with schema_editor.connection.cursor() as cursor:
+        cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+
+
 def trim_sqlite(fields):
     """A RunPython step for the way back on SQLite: cut the converted text to
     its date (PostgreSQL's cast already does)."""

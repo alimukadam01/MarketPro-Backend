@@ -4,7 +4,7 @@ import django.utils.timezone
 import root.moments
 from django.db import migrations
 
-from root.moment_migrations import backdated, trim_sqlite
+from root.moment_migrations import backdated, checks_now, trim_sqlite
 
 # Dates that become times (plans/stock-count-fixes.md 6.2), and the invoice
 # dates that already were: every existing value at 15:00 Karachi time on its
@@ -50,6 +50,11 @@ class Migration(migrations.Migration):
             name='date_issued',
             field=root.moments.IssuedMomentField(default=django.utils.timezone.now),
         ),
+        # Back: the checks the step below queued, before the columns change.
+        migrations.RunPython(migrations.RunPython.noop, checks_now),
         migrations.RunPython(backdated(CONVERTED, 'date'), backdated(CONVERTED, 'time')),
         migrations.RunPython(backdated(ISSUED, 'time'), migrations.RunPython.noop),
+        # Forward: the checks the data steps queued, before the migration
+        # ends (root/moment_migrations.checks_now).
+        migrations.RunPython(checks_now, migrations.RunPython.noop),
     ]
