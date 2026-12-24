@@ -12,7 +12,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import status
 from root.utils import get_active_business
 from root.models import BaseQuerySet, Location, ProductVariant
-from root.moments import local_day, new_moment
+from root.moments import local_day, new_count_moment
 from .count_history import count_list, delete_count, has_inventory_access, preview_count_delete
 from .locations import LocationStockError, default_location, default_movements_after
 from .filters import InventoryItemFilter, StockTransferFilter
@@ -173,7 +173,7 @@ class InventoryItemsViewSet(ModelViewSet):
 
         item = self.get_object()
         try:
-            moved = default_movements_after(item, new_moment(day), default_location(business.id))
+            moved = default_movements_after(item, new_count_moment(day), default_location(business.id))
             return Response({'date': day.isoformat(), **moved}, status=status.HTTP_200_OK)
         except Exception as error:
             print(error)

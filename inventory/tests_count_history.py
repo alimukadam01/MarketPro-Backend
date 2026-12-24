@@ -70,10 +70,12 @@ class ListTests(CountHistoryFixture):
         self.assertEqual([(r["counted_at"], r["counted"], r["is_latest"]) for r in shop],
                          [(timezone.localdate().isoformat(), 4, True),
                           (days_ago(2).isoformat(), 6, False)])
-        self.assertEqual(shop[1]["time"], "15:00")
+        # A back-dated count is 9:00 that day (owner, 24 Dec 2026).
+        self.assertEqual(shop[1]["time"], "09:00")
         store = self.counts(self.store)
         self.assertEqual([(r["counted_at"], r["counted"]) for r in store],
                          [(days_ago(1).isoformat(), 5)])
+        self.assertEqual(store[0]["time"], "09:00")
         self.assertEqual(self.counts(self.godown), [])
 
     def test_a_location_count_keeps_where_and_what(self):
@@ -164,18 +166,18 @@ class CreatedWithLocationsTests(CountHistoryFixture):
 class DefaultDeleteTests(CountHistoryFixture):
 
     def test_deleting_the_only_count_lets_the_held_back_sale_move_stock(self):
-        """10 bought, 1 sold, counted 8 yesterday, 3 sold yesterday after it
-        (held back: the same 15:00). Deleting the count: 10 - 1 - 3 = 6."""
+        """10 bought, counted 8 yesterday, then a sale of 3 dated the day
+        before typed in (held back: before the count). Deleting the count:
+        10 - 3 = 7."""
         self.buy("2026-11-01", 10, 100)
-        self.sell(days_ago(2).isoformat(), 1)
         self.count({self.shop: (8, days_ago(1))})
-        self.sell(days_ago(1).isoformat(), 3)
+        self.sell(days_ago(2).isoformat(), 3)
         self.assert_settled(8)
         entry = self.entry()
 
         preview = self.preview(entry)
         self.assertEqual((preview["stock_before"], preview["stock_after"], preview["sales_lines"],
-                          preview["is_latest"], preview["held_from"]), (8, 6, 1, True, None))
+                          preview["is_latest"], preview["held_from"]), (8, 7, 1, True, None))
         # The preview changed nothing.
         self.assert_settled(8)
         self.assertTrue(InventoryCostEntry.objects.filter(pk=entry.pk).exists())
@@ -183,7 +185,7 @@ class DefaultDeleteTests(CountHistoryFixture):
         self.remove(entry)
         item = self.stock()
         self.assertIsNone(item.stock_counted_at)
-        self.assert_settled(6)
+        self.assert_settled(7)
         self.assertEqual(self.counts(), [])
 
     def test_deleting_the_latest_goes_back_to_the_count_before(self):

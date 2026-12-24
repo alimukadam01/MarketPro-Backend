@@ -1197,11 +1197,12 @@ class CountDateTests(BacklogFixture):
         self.count(80, self.yesterday)
         self.assertEqual(self.row()[0], 85)
 
-    def test_a_line_dated_on_the_count_day_is_already_in_the_count(self):
+    def test_a_line_dated_on_the_count_day_comes_after_it(self):
+        # A back-dated count is 9:00, the day's lines 15:00 (24 Dec 2026).
         self.sale(self.yesterday, 4)
         self.sale(self.today, 3)
         self.count(80, self.yesterday)
-        self.assertEqual(self.row()[0], 77)
+        self.assertEqual(self.row()[0], 73)
 
     def test_a_count_dated_today_takes_in_nothing(self):
         self.sale(self.today, 5)

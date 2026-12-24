@@ -14,7 +14,8 @@ from django.db import connection
 from django.utils import timezone
 
 from root.moment_migrations import backdated
-from root.moments import BACKDATED_TIME, local_day
+from inventory.models import InventoryItem
+from root.moments import BACKDATED_TIME, at, local_day
 
 from .models import ReturnedItem, SalesInvoice
 from .tests_stock_fixes import DeleteFixture
@@ -117,11 +118,24 @@ class SameDayTests(DeleteFixture):
         self.delete("sales-invoices", [sale.id])
         self.assert_stock(20)
 
-    def test_a_back_dated_count_and_bill_on_the_same_day_tie(self):
+    def test_a_back_dated_bill_on_a_back_dated_counts_day_comes_after_it(self):
+        """A back-dated count is 9:00, the day's back-dated bills 15:00, so
+        they move stock (owner, 24 Dec 2026)."""
         self.buy("2026-11-01", 30, 100)
         self.count(20, self.yesterday.isoformat())
+        self.assertEqual(clock(self.stock().stock_counted_at), datetime.time(9, 0))
         self.sell(self.yesterday.isoformat(), 2, 150)
-        self.assert_stock(20)
+        self.assert_stock(18)
+
+    def test_a_count_saved_at_15_00_still_ties_with_that_days_bills(self):
+        """Counts saved before the 9:00 rule keep the 15:00 the migration
+        gave them, so a bill back-dated to that day stays held back."""
+        self.buy("2026-11-01", 30, 100)
+        self.count(20, self.yesterday.isoformat())
+        InventoryItem.objects.filter(pk=self.stock().pk).update(
+            stock_counted_at=at(self.yesterday, datetime.time(15, 0)))
+        self.sell(self.yesterday.isoformat(), 2, 150)
+        self.assertEqual(self.stock().quantity, 20)
 
 
 class MigrationStepTests(DeleteFixture):

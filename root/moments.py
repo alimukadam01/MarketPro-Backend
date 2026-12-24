@@ -14,9 +14,15 @@ Assigning a plain date to one applies the owner's rule (6.3, 22 and 23 Dec):
     an existing record, date unchanged .. its time stays
     an existing record, date edited ..... the new date, its first time kept
 
+Stock counts differ in one place (owner, 24 Dec 2026): a new count dated
+another day gets 9:00 on that day (new_count_moment), so the day's bills,
+back-dated to 15:00, come after it and move stock. Counts saved before this
+keep the 15:00 the migration gave them.
+
 A date+time is taken as given. Code that makes a new count or history row
-for "now" passes new_moment(day) itself, so a recount on the same day is a
-new moment rather than an edit of the last one.
+for "now" passes new_moment(day) - new_count_moment(day) for a count -
+itself, so a recount on the same day is a new moment rather than an edit of
+the last one.
 
 The columns stay what they were called. The API shows them as dates, as
 before (DayField); date_issued, which always held a time, keeps showing it
@@ -30,6 +36,8 @@ from django.utils import timezone
 from rest_framework import serializers
 
 BACKDATED_TIME = datetime.time(15, 0)
+# A back-dated stock count: the morning, before the day's bills (24 Dec).
+COUNT_TIME = datetime.time(9, 0)
 
 
 def is_day(value):
@@ -57,6 +65,15 @@ def new_moment(day, now=None):
     if day == timezone.localdate(now):
         return now
     return at(day, BACKDATED_TIME)
+
+
+def new_count_moment(day, now=None):
+    """The time a new stock count dated `day` gets: now for today, else 9:00
+    (the default location's count and the other locations' alike)."""
+    now = now or timezone.now()
+    if day == timezone.localdate(now):
+        return now
+    return at(day, COUNT_TIME)
 
 
 def moved_moment(day, previous):

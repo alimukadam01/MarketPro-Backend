@@ -24,7 +24,7 @@ from audit.helpers import audited_bulk_create, audited_update
 from inventory.models import InventoryItem
 from inventory.serializers import derive_on_hand, validate_count_date
 from root.models import ProductVariant
-from root.moments import local_day, new_moment
+from root.moments import local_day, new_count_moment
 from root.new_records import create_customer, create_supplier, supplier_label
 from root.utils import get_active_business, local_date
 from sales.lines import display_extra_fields, field_labels
@@ -459,13 +459,13 @@ class BacklogWorkViewSet(GenericViewSet):
     def _row_changes(self, values, reserved=0):
         """Stock row fields from a list line. A count sets the quantity, on
         hand follows it (inventory.serializers.DERIVED_STOCK_FIELDS), and the
-        count is timed (§8): now for today, 15:00 for an earlier day
+        count is timed (§8): now for today, 9:00 for an earlier day
         (root/moments.py). `reserved` is the existing row's."""
         changes = {}
         if values.get('quantity') is not None:
             changes['quantity'] = values['quantity']
             derive_on_hand(changes, reserved)
-            changes['stock_counted_at'] = new_moment(values.get('counted_at') or timezone.localdate())
+            changes['stock_counted_at'] = new_count_moment(values.get('counted_at') or timezone.localdate())
         for field in ('unit_price', 'unit_cost', 'reorder_level'):
             if values.get(field) is not None:
                 changes[field] = values[field]
