@@ -6,7 +6,7 @@ import django.db.models.deletion
 import root.moments
 from django.db import migrations, models
 
-from root.moment_migrations import backdated, trim_sqlite
+from root.moment_migrations import backdated, checks_now, trim_sqlite
 
 # Dates that become times (plans/stock-count-fixes.md 6.2): every existing
 # value at 15:00 Karachi time on its date (root/moment_migrations.py).
@@ -86,6 +86,11 @@ class Migration(migrations.Migration):
             name='counted_at',
             field=root.moments.MomentField(blank=True, null=True),
         ),
+        # Back: the checks the step below queued, before the columns change.
+        migrations.RunPython(migrations.RunPython.noop, checks_now),
         migrations.RunPython(backdated(CONVERTED, 'date'), backdated(CONVERTED, 'time')),
         migrations.RunPython(fill_location_counts, migrations.RunPython.noop),
+        # Forward: the checks the data steps queued, before Django adds the
+        # new indexes (root/moment_migrations.checks_now).
+        migrations.RunPython(checks_now, migrations.RunPython.noop),
     ]
