@@ -3,7 +3,7 @@ from django.utils import timezone
 from rest_framework import serializers
 from root.serializers import BaseItemSerializer, ProductVariantSerializer, SimpleProductVariantSerializer
 from root.models import Location
-from root.moments import DayField, local_day, new_moment
+from root.moments import DayField, local_day, new_count_moment
 from root.search.labels import product_label
 from audit import context as audit_context
 from .models import (Inventory, InventoryCostEntry, InventoryItem, LocationStock, StockTransfer,
@@ -81,10 +81,10 @@ def read_location_counts(business_id, rows):
 
 def stamp_count(values, quantity_set):
     """A person typing a quantity has counted the stock (§8): the count is
-    timed now, or at 15:00 on the day given (an import, or a count typed in
+    timed now, or at 9:00 on the day given (an import, or a count typed in
     after the day it was taken: root/moments.py)."""
     if quantity_set:
-        values['stock_counted_at'] = new_moment(
+        values['stock_counted_at'] = new_count_moment(
             local_day(values.get('stock_counted_at')) or timezone.localdate())
     return values
 
@@ -180,7 +180,7 @@ class InventoryItemCreateSerializer(serializers.ModelSerializer):
             values['stock_counted_at'] = next(
                 (day for location, _, day in counts if location.is_default and day), today)
             typed = next((quantity for location, quantity, _ in counts if location.is_default), 0)
-            others = [(location, quantity, new_moment(day or today))
+            others = [(location, quantity, new_count_moment(day or today))
                       for location, quantity, day in counts
                       if not location.is_default and quantity]
         # A new row reserves nothing, so on hand is the quantity.
@@ -314,7 +314,7 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
             values.pop('quantity', None)
         else:
             day = values.pop('stock_counted_at', None) or timezone.localdate()
-            moment = new_moment(day)
+            moment = new_count_moment(day)
             if self.is_older(moment):
                 history_only = (moment, values.pop('quantity'))
         if counted and not history_only:
@@ -362,7 +362,7 @@ class InventoryItemUpdateSerializer(serializers.ModelSerializer):
         history_only = None
         if at_default is not None:
             default, typed, day = at_default
-            moment = new_moment(day)
+            moment = new_count_moment(day)
             if self.is_older(moment):
                 history_only = (moment, typed + others_on(item, moment, default), typed)
             else:

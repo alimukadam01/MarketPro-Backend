@@ -36,7 +36,7 @@ from django.utils import timezone
 
 from audit import context as audit_context
 from root.models import Location
-from root.moments import local_day, new_moment
+from root.moments import local_day, new_count_moment
 from root.search.labels import product_label
 
 from .costing import costs_changed, money2
@@ -176,7 +176,7 @@ def count_locations(item, counts):
     """
     Counts at locations other than the default: [(location, quantity, day)].
     Each sets what the location holds, at the count's time (now for today,
-    15:00 for an earlier day: root/moments.py), and adds the units found (or
+    9:00 for an earlier day: root/moments.py), and adds the units found (or
     lost) to the total, which the default's figure doesn't change by. A
     'location_count' row in the cost history records them, +0 when the
     figure was right (the count still happened, and moves the date), with
@@ -200,7 +200,7 @@ def count_locations(item, counts):
             inventory_item=item, location=location).first()
         held = row.quantity if row else 0
         counted = True
-        moment = new_moment(day)
+        moment = new_count_moment(day)
         if row is not None and row.counted_at and moment < row.counted_at:
             InventoryCostEntry.objects.create(
                 business_id=item.business_id, inventory_item=item, entry_type='location_count',
