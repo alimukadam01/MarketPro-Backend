@@ -185,7 +185,8 @@ class InventoryItemsViewSet(ModelViewSet):
         """
         The stock row's cost history, newest first (fix plan 5.4,
         inventory/costing.py). Accounting data: invisible without accounting
-        access. ?offset= and ?limit= (default 50, at most 200) page it.
+        access. Every row at once (owner, 24 Dec 2026); ?offset= and ?limit=
+        (at most 200) still page it for a caller that sends them.
         With a History cutover date (plans/stock-count-fixes.md 6.5) it
         starts on that day; without one it shows everything.
         """
@@ -201,7 +202,8 @@ class InventoryItemsViewSet(ModelViewSet):
             item = self.get_object()
             try:
                 offset = max(int(request.query_params.get('offset', 0)), 0)
-                limit = min(max(int(request.query_params.get('limit', 50)), 1), 200)
+                limit = request.query_params.get('limit')
+                limit = min(max(int(limit), 1), 200) if limit else None
             except ValueError:
                 return Response({'detail': 'Bad Request.'}, status=status.HTTP_400_BAD_REQUEST)
             entries = (
@@ -215,7 +217,7 @@ class InventoryItemsViewSet(ModelViewSet):
             # Same moment, newest first: the reverse of the walk's order.
             rows = sorted(entries, key=lambda e: (e.effective_date, COST_ORDER[e.entry_type], e.id),
                           reverse=True)
-            page = rows[offset:offset + limit]
+            page = rows[offset:offset + limit] if limit else rows[offset:]
             return Response({
                 'count': len(rows),
                 'cutover': cutover.isoformat() if cutover else None,
