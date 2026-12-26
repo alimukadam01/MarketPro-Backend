@@ -263,6 +263,21 @@ class CostHistoryEndpointTests(CostFixture):
         BusinessConfig.objects.filter(business=self.business).update(accounting=False)
         self.assertEqual(self.client.get(self.url()).status_code, 403)
 
+    def test_every_row_at_once_without_a_limit(self):
+        # Owner, 24 Dec 2026: the stock history loads all at once.
+        self.buy("2026-01-10", 10, 100)
+        item = self.stock()
+        first = item.cost_history.get()
+        InventoryCostEntry.objects.bulk_create([
+            InventoryCostEntry(business=self.business, inventory_item=item, entry_type="adjustment",
+                               effective_date=first.effective_date, quantity=0,
+                               quantity_after=first.quantity_after, average_after=first.average_after)
+            for _ in range(250)])
+        body = self.client.get(self.url()).json()
+        self.assertEqual((body["count"], len(body["results"])), (251, 251))
+        paged = self.client.get(self.url(), {"offset": 0, "limit": 500}).json()
+        self.assertEqual(len(paged["results"]), 200)
+
 
 class GoLiveTests(CostFixture):
 
