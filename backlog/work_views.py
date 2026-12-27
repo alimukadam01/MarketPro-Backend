@@ -531,6 +531,9 @@ class BacklogWorkViewSet(GenericViewSet):
                        'extra_fields': line.extra_fields or {},
                        'extra_fields_display': display_extra_fields(line.extra_fields, labels),
                        'discount': line.discount or {},
+                       # Held back by the stock count: a later date would take
+                       # its stock out, so the form checks it (register BD4).
+                       'stock_skipped': bool(getattr(line, 'stock_skipped', False)),
                        # A purchase line's own tax (sales/lines.py); sales lines have none.
                        **({} if sales else {'tax': line.tax or {}})}
                       for line in lines],

@@ -338,12 +338,14 @@ class InventoryItemsViewSet(ModelViewSet):
                     "product": variant,
                     "available_quantity": max(stock[variant.id].quantity_on_hand, 0) if variant.id in stock else 0,
                     "unit_price": stock[variant.id].unit_price if variant.id in stock else None,
+                    "stock_counted_at": stock[variant.id].stock_counted_at if variant.id in stock else None,
                 } for variant in variants]
             else:
                 available_products = [{
                     "product": item.product,
                     "available_quantity": item.quantity_on_hand,
-                    "unit_price": item.unit_price
+                    "unit_price": item.unit_price,
+                    "stock_counted_at": item.stock_counted_at,
                 } for item in rows.filter(quantity_on_hand__gt=0)]
 
             serializer = AvailableProductSerializer(available_products, many=True)
