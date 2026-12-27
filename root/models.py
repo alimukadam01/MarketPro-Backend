@@ -175,6 +175,9 @@ class BusinessConfig(models.Model):
     # permissions are derived from this model, and any module in
     # EmployeeAccess.all_modules without a field here is granted unconditionally.
     targets = models.BooleanField(default=False)
+    # Services (service invoices from workers). Off for every business until
+    # the owner turns it on (Services plan, P5).
+    services = models.BooleanField(default=False)
 
     def __str__(self):
         return f"Config for {self.business.name}"
@@ -201,6 +204,7 @@ class EmployeeAccess(models.Model):
         "returned_items":{"view": bool, "create": bool, "edit": bool, "delete": bool},
         "accounting":    {"view": bool, "create": bool, "edit": bool, "delete": bool},
         "targets":       {"view": bool, "create": bool, "edit": bool, "delete": bool},
+        "services":      {"view": bool, "create": bool, "edit": bool, "delete": bool},
     }
     """
 
@@ -222,6 +226,8 @@ class EmployeeAccess(models.Model):
         "backlog_entries",
         "accounting",
         "targets",
+        # Jobs, worker rates and service invoices (Services plan, Q11).
+        "services",
     ]
 
     employee = models.OneToOneField(
@@ -636,6 +642,34 @@ class Supplier(PartyRole):
 
     def __str__(self):
         return f"{self.person.business_name}: {self.person.name}"
+
+
+class WorkerQuerySet(BaseQuerySet):
+    pass
+
+
+class WorkerManager(RoleManager):
+
+    def get_queryset(self):
+        return WorkerQuerySet(self.model)
+
+
+class Worker(PartyRole):
+    """
+    The worker role of a Person: who does a job for the business and sends a
+    service invoice for it - the polish man, the carpenter (Services plan,
+    Phase I). The business owes a worker, so its documents sit on the payable
+    side, as a supplier's do. Its details are the person's.
+    """
+
+    KIND = 'worker'
+    LABEL = 'Worker'
+    SIDE = 'payable'
+
+    objects = WorkerManager()
+
+    def __str__(self):
+        return f"{self.person.name}"
 
 
 class ExpenseQuerySet(BaseQuerySet):

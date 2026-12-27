@@ -39,20 +39,20 @@ class PersonViewSet(ModelViewSet):
             return Person.objects.none()
 
         queryset = (Person.objects.filter(business_id=business.id)
-                    .select_related('city', 'customer', 'supplier')
+                    .select_related('city', *ROLES)
                     .prefetch_related('opening_balances')
                     .order_by('name', 'id'))
 
         params = self.request.query_params
         role = params.get('role')
-        if role in ('customer', 'supplier'):
+        if role in ROLES:
             queryset = queryset.filter(**{f'{role}__isnull': False})
             # ?active=false lists the people whose role is switched off.
             active = params.get('active')
             if active in ('true', 'false'):
                 queryset = queryset.filter(**{f'{role}__is_active': active == 'true'})
         elif role == 'none':
-            queryset = queryset.filter(customer__isnull=True, supplier__isnull=True)
+            queryset = queryset.filter(**{f'{kind}__isnull': True for kind in ROLES})
         return queryset
 
     def get_serializer_class(self):

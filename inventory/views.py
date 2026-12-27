@@ -60,6 +60,8 @@ def cost_entry_row(entry):
         'reference': entry_reference(entry),
         'purchase_invoice': getattr(entry.purchase_invoice_item, 'purchase_invoice_id', None),
         'sales_invoice': getattr(entry.sales_invoice_item, 'sales_invoice_id', None),
+        # A plugged-in row's document: a 'service' row's service invoice.
+        'source_id': entry.source_id,
         'by': (user.get_full_name() or user.username) if user else None,
     }
 
