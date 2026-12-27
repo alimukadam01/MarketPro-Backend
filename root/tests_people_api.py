@@ -147,7 +147,8 @@ class PersonCreateAndEditTests(PeopleAPIFixture):
     def test_a_person_with_no_role_is_allowed(self):
         response = self.client.post('/people/', {'name': 'Kamran Iqbal'}, format='json')
         self.assertEqual(response.status_code, 201, response.content)
-        self.assertEqual(response.json()['roles'], {'customer': None, 'supplier': None})
+        self.assertEqual(response.json()['roles'],
+                         {'customer': None, 'supplier': None, 'worker': None})
 
     def test_opening_balances_belong_to_the_person_not_the_roles(self):
         # A supplier-only person's Receivable opening is money they hold,

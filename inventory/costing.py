@@ -23,6 +23,9 @@ from the invoices, so it is rebuilt whenever one of them changes:
     adjustment  a deleted invoice or return whose stock was left as
               it was (sales/deletes.py): in at its cost, or out at
               the average                                        (anchor)
+    service   a value added to the whole stock row, no units: a
+              service invoice line's cost (Services plan, P2)    (derived)
+              - plugged in by the services app (register_value_event)
 
 Anchors are what a person did; they are kept and only their figures are
 refreshed. Derived rows are deleted and written again on every rebuild.
@@ -42,13 +45,16 @@ The walk reads plain values and takes the model classes as `M`, so the
 go-live migration can run it with historical models.
 """
 from contextvars import ContextVar
+from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Callable
 
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
 ANCHOR_TYPES = ('opening', 'count', 'edit', 'write_off', 'location_count', 'adjustment')
+# Grows by each value event another app registers (register_value_event).
 DERIVED_TYPES = ('purchase', 'return', 'sale')
 SAME_DAY_ORDER = {'opening': 0, 'purchase': 1, 'return': 2, 'sale': 3, 'write_off': 4,
                   'location_count': 5, 'adjustment': 6, 'count': 7, 'edit': 8}
@@ -63,6 +69,59 @@ def money2(value):
     if value is None:
         return None
     return float(Decimal(str(value)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+
+
+# ── value events other apps plug in ──────────────────────────────────────────
+#
+# A value event adds an amount to a stock row's value without moving units:
+# the cost of polishing the tables already in stock (Services plan, P2). The
+# app that owns the document registers one from its AppConfig.ready(), so
+# this module never imports it:
+#
+#     gather(item)       -> [ValueEvent], the row's events, live models
+#     write_back(item, applied)
+#                        applied is {line_id: amount added, or None when it
+#                        could not be}: what each document line shows
+#
+# The owning app calls costs_changed when one of its documents changes.
+#
+# The amount is spread over every unit in stock at that moment:
+#     new average = (units x average + amount) / units
+# With no units in stock it is not applied: there is nothing to add it to.
+# Stock no purchase has priced yet counts as costing 0, so the amount is not
+# lost.
+
+
+@dataclass(frozen=True)
+class ValueEvent:
+    moment: object       # when it happened (root/moments.py)
+    line_id: int         # the document line it came from; ties sort by it
+    amount: float        # what it adds to the row's value
+    reference: str       # the document's number, kept on the history row
+    source_id: int       # the document's id, for the screen's link
+
+
+@dataclass(frozen=True)
+class ValueEventSource:
+    kind: str            # its InventoryCostEntry.entry_type
+    gather: Callable
+    write_back: Callable
+
+
+VALUE_EVENTS = {}
+
+
+def register_value_event(kind, after, gather, write_back):
+    """
+    Plug a value event into the walk. `after` is the type it follows at the
+    same moment; it sits before the next one. Registering again replaces it.
+    """
+    global DERIVED_TYPES
+    VALUE_EVENTS[kind] = ValueEventSource(kind, gather, write_back)
+    if kind not in DERIVED_TYPES:
+        DERIVED_TYPES = DERIVED_TYPES + (kind,)
+    # Halfway to the next type, so no existing order changes.
+    SAME_DAY_ORDER[kind] = SAME_DAY_ORDER[after] + 0.5
 
 
 # ── what one purchased unit costs ────────────────────────────────────────────
@@ -165,17 +224,29 @@ def gather_events(M, item):
         if returned.quantity > 0:
             events.append((returned.return_date, 'return', returned, returned.pk))
 
+    # Plugged-in events read the live models only: a historical walk (a
+    # migration) runs without them.
+    if M is LIVE:
+        for source in VALUE_EVENTS.values():
+            for event in source.gather(item):
+                events.append((event.moment, source.kind, event, event.line_id))
+
     return [e for e in events if e[0] is not None]
 
 
-def walk(M, item):
+def walk(M, item, events=None):
     """
     Walk this stock row's events in order. Returns (rows, sale_costs,
     return_costs, average): the history rows to store (anchors keep their
     instance), each sale line's cost by id, each newer return's cost by id,
     and the last average (None when nothing ever priced it).
+
+    `events` replaces the gathered ones, for a preview that walks the row
+    with a record that is not saved yet.
     """
-    events = sorted(gather_events(M, item),
+    if events is None:
+        events = gather_events(M, item)
+    events = sorted([e for e in events if e[0] is not None],
                     key=lambda e: (e[0], SAME_DAY_ORDER[e[1]], e[3]))
     quantity, average = 0, None
     rows, sale_costs, return_costs = [], {}, {}
@@ -251,6 +322,16 @@ def walk(M, item):
             if payload.unit_cost is not None:
                 average = float(payload.unit_cost)
             rows.append(('anchor', payload, quantity, average))
+        elif kind in VALUE_EVENTS:
+            before = average
+            applied = None
+            if quantity > 0:
+                average = (quantity * (average or 0) + payload.amount) / quantity
+                applied = money2(payload.amount)
+            rows.append((kind, dict(
+                effective_date=day, quantity=0, unit_cost=applied,
+                previous_cost=money2(before), reference=payload.reference or '',
+                source_id=payload.source_id, _line=payload.line_id), quantity, average))
 
     return rows, sale_costs, return_costs, average
 
@@ -263,12 +344,16 @@ def rebuild_item(M, item):
     M.InventoryCostEntry.objects.filter(
         inventory_item_id=item.pk, entry_type__in=DERIVED_TYPES).delete()
     derived, anchors = [], []
+    applied = {kind: {} for kind in VALUE_EVENTS}
     for kind, data, quantity_after, average_after in rows:
         if kind == 'anchor':
             data.quantity_after = quantity_after
             data.average_after = money2(average_after)
             anchors.append(data)
         else:
+            if kind in VALUE_EVENTS:
+                data = dict(data)
+                applied[kind][data.pop('_line')] = data['unit_cost']
             derived.append(M.InventoryCostEntry(
                 business_id=item.business_id, inventory_item_id=item.pk, entry_type=kind,
                 quantity_after=quantity_after, average_after=money2(average_after), **data))
@@ -300,6 +385,11 @@ def rebuild_item(M, item):
             changed.append(returned)
     if changed:
         M.ReturnedItem.objects.bulk_update(changed, ['unit_cost'], batch_size=500)
+
+    # Each plugged-in document's lines: what they added, if anything.
+    if M is LIVE:
+        for kind, source in VALUE_EVENTS.items():
+            source.write_back(item, applied[kind])
 
     if average is not None:
         cost = money2(average)

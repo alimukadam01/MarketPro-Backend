@@ -1,7 +1,9 @@
 """
 People: the rules behind /people/ (register #29, R1-R35, S1-S11).
 
-A Person is one person or firm; Customer and Supplier are the roles they play.
+A Person is one person or firm; Customer, Supplier and Worker are the roles
+they play. A worker does jobs for the business (Services plan, Phase I); like
+a supplier, what the business owes them is Payable.
 Only a person is ever deleted. A role is deactivated, never deleted on its
 own, and deleting a person first shows everything that goes with it.
 
@@ -24,11 +26,11 @@ from accounts.settlement import settle_person, settle_sides
 from audit.helpers import audited_update
 from sales.models import PurchaseInvoice, SalesInvoice
 
-from .models import WALK_IN_CUSTOMER_NAME, Customer, Person, Supplier
+from .models import WALK_IN_CUSTOMER_NAME, Customer, Person, Supplier, Worker
 from .utils import get_active_business, local_date
 
 MODULE = 'people'
-ROLES = {'customer': Customer, 'supplier': Supplier}
+ROLES = {'customer': Customer, 'supplier': Supplier, 'worker': Worker}
 
 
 # ── Access ────────────────────────────────────────────────────────────────────
@@ -77,7 +79,7 @@ class HasPeopleAccess(BasePermission):
 # ── Roles ─────────────────────────────────────────────────────────────────────
 
 def role_of(person, kind):
-    """The person's customer or supplier record, or None."""
+    """The person's role record of this kind, or None."""
     try:
         return getattr(person, kind)
     except ROLES[kind].DoesNotExist:
@@ -100,7 +102,7 @@ def role_balance(business_id, role):
 def change_role(person, kind, action):
     """add, activate or deactivate one role. Returns the role record."""
     if kind not in ROLES:
-        raise PeopleError('Role must be customer or supplier.')
+        raise PeopleError('Role must be customer, supplier or worker.')
     role = role_of(person, kind)
     if action == 'add':
         if role is not None:
@@ -164,6 +166,15 @@ def last_activity(business_id, person_ids):
     for row in (PurchaseInvoice.objects.filter(business_id=business_id, supplier__person_id__in=person_ids)
                 .values('supplier__person_id').annotate(last=Max('date_issued'))):
         keep(row['supplier__person_id'], row['last'])
+    # Every other document on a khaata: service invoices from a worker.
+    from accounts.khaata.sources import SOURCES
+    for source in SOURCES:
+        if source.name in ('sales_invoice', 'purchase_invoice'):
+            continue
+        for row in (source.model.objects
+                    .filter(business_id=business_id, **{f'{source.person_path}__in': person_ids})
+                    .values(source.person_path).annotate(last=Max('date_issued'))):
+            keep(row[source.person_path], row['last'])
     for row in (PartyPayment.objects.filter(business_id=business_id, person_id__in=person_ids)
                 .values('person_id').annotate(last=Max('transaction__date'))):
         keep(row['person_id'], row['last'])
@@ -177,12 +188,17 @@ DELETE_LABELS = {
     'root.person': ('Person', None),
     'root.customer': ('Customer role', None),
     'root.supplier': ('Supplier role', None),
+    'root.worker': ('Worker role', None),
     'sales.salesinvoice': ('Sales invoices', 'total'),
     'sales.salesinvoiceitem': ('Sales invoice lines', None),
     'sales.purchaseinvoice': ('Purchase invoices', 'total'),
     'sales.purchaseinvoiceitem': ('Purchase invoice lines', None),
     'sales.salesreceipt': ('Payments received on sales invoices', 'amount'),
     'sales.purchasereceipt': ('Payments made on purchase invoices', 'amount'),
+    'services.servicepurchaseinvoice': ('Service invoices', 'total'),
+    'services.servicepurchaseline': ('Service invoice lines', None),
+    'services.servicepurchasereceipt': ('Payments made on service invoices', 'amount'),
+    'services.workerrate': ('Worker rates', None),
     'accounts.transaction': ('Transactions (money records and notes)', 'amount'),
     'accounts.partypayment': ('Links from transactions to this person', None),
     'accounts.partyopeningbalance': ('Opening balances', 'amount'),
@@ -312,7 +328,7 @@ def delete_person(person, confirm_name):
 def has_records(person):
     """Whether deleting this person would take anything beyond the person and roles."""
     collector = _collect(person)
-    simple = {'root.person', 'root.customer', 'root.supplier'}
+    simple = {'root.person', *(f'root.{kind}' for kind in ROLES)}
     if any(model._meta.label_lower not in simple and instances
            for model, instances in collector.data.items()):
         return True
@@ -398,7 +414,7 @@ def merge(kept, other, name=None, phone=None):
             theirs.delete()
 
         other.refresh_from_db()
-        _move_related(other, kept, skip=('customer', 'supplier'))
+        _move_related(other, kept, skip=tuple(ROLES))
 
         if name is not None:
             kept.name = name

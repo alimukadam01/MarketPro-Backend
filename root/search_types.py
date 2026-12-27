@@ -74,7 +74,7 @@ register(SearchType(
 
 def _person_roles(person):
     roles = []
-    for kind, label in (("customer", "Customer"), ("supplier", "Supplier")):
+    for kind, label in (("customer", "Customer"), ("supplier", "Supplier"), ("worker", "Worker")):
         # A missing reverse one-to-one raises an AttributeError subclass.
         role = getattr(person, kind, None)
         if role is not None:
@@ -91,7 +91,7 @@ register(SearchType(
     text_fields=["name", "business_name", "email", "address", "city__name", "notes"],
     number_fields=["id"],
     phone_fields=["phone"],
-    select_related=["city", "customer", "supplier"],
+    select_related=["city", "customer", "supplier", "worker"],
     order_by=["name", "id"],
     priority=150,
     to_hit=lambda person: Hit(

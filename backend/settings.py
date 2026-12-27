@@ -64,6 +64,7 @@ INSTALLED_APPS = [
     'backlog',
     'accounts',
     'targets',
+    'services',
     'audit',
 ]
 
