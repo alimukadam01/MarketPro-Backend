@@ -409,6 +409,10 @@ class AvailableProductSerializer(serializers.Serializer):
     product = ProductVariantSerializer()
     available_quantity = serializers.IntegerField()
     unit_price = serializers.IntegerField()
+    # The day of the stock count (None if never counted, or no stock row). A
+    # sale dated before that day moves no stock, so the sales screens let an
+    # item run out be picked on such an invoice (register BD1-BD3).
+    stock_counted_at = DayField(allow_null=True, required=False)
 
 # ── Stock transfers (plans/location-stock.md) ────────────────────────────────
 

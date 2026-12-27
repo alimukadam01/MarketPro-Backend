@@ -104,3 +104,16 @@ class InvoiceWorkflowTests(TestCase):
                   for row in self.client.get(url + "?include_out_of_stock=1").json()}
         self.assertEqual(listed, {self.white.id: 50, self.blue.id: 0, never.id: 0})
 
+    def test_the_sales_picker_says_when_each_item_was_counted(self):
+        """The day of the stock count, so a sale dated before it can take an
+        item that has run out (register BD1); none for one never counted or
+        never stocked."""
+        from datetime import date
+        from root.moments import new_count_moment
+        InventoryItem.objects.filter(product=self.blue).update(
+            quantity_on_hand=0, quantity=0, stock_counted_at=new_count_moment(date(2026, 12, 20)))
+        never = ProductVariant.objects.create(base=self.white.base, name="Green", sku="WF-3")
+        url = f"/inventory/{self.business.id}/items/get_available_items/?include_out_of_stock=1"
+        counted = {row["product"]["id"]: row["stock_counted_at"] for row in self.client.get(url).json()}
+        self.assertEqual(counted, {self.white.id: None, self.blue.id: "2026-12-20", never.id: None})
+
