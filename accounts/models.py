@@ -573,6 +573,8 @@ class Transaction(models.Model):
 
     OUT_TYPES = [
         'purchase_payment',
+        # Money paid on a service invoice, to its worker (Services plan).
+        'service_purchase_payment',
         'payment_made',
         'sales_return_refund',
         'expense',
@@ -625,7 +627,10 @@ class Transaction(models.Model):
     # actually received on the Receivable side's documents and on account,
     # and every rupee paid on the Payable side's.
     SALES_MONEY_TYPES = ['sale_payment', 'payment_received']
-    PURCHASE_MONEY_TYPES = ['purchase_payment', 'payment_made']
+    # A payment on a service invoice is money paid on the Payable side too
+    # (Services plan, P4): it counts here, though the service invoice itself
+    # is not a purchase.
+    PURCHASE_MONEY_TYPES = ['purchase_payment', 'service_purchase_payment', 'payment_made']
 
     @classmethod
     def khaata_types(cls, side=None, effect=None, money_only=False):
@@ -649,6 +654,7 @@ class Transaction(models.Model):
         ('loan_received', 'Loan Received'),
         ('other_income', 'Other Income'),
         ('purchase_payment', 'Purchase Payment'),
+        ('service_purchase_payment', 'Service Invoice Payment'),
         ('payment_made', 'Payment Made'),
         ('sales_return_refund', 'Sales Return Refund'),
         ('expense', 'Expense'),
@@ -736,6 +742,10 @@ class Transaction(models.Model):
         'root.Expense', on_delete=models.CASCADE,
         null=True, blank=True, related_name='transaction_record'
     )
+    service_purchase_receipt = models.OneToOneField(
+        'services.ServicePurchaseReceipt', on_delete=models.CASCADE,
+        null=True, blank=True, related_name='transaction_record'
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -782,6 +792,7 @@ class Transaction(models.Model):
         return bool(
             self.sales_receipt_id
             or self.purchase_receipt_id
+            or self.service_purchase_receipt_id
             or self.expense_id
         )
 

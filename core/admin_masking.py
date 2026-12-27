@@ -97,6 +97,10 @@ MASKED_AMOUNT_FIELDS = {
     "inventory.InventoryCostEntry": ("unit_cost", "previous_cost", "average_after"),
     "targets.Target": ("target_value",),
     "targets.ManualDataPoint": ("value",),
+    "services.WorkerRate": ("rate",),
+    "services.ServicePurchaseInvoice": ("sub_total", "total"),
+    "services.ServicePurchaseLine": ("rate", "cost_added"),
+    "services.ServicePurchaseReceipt": ("amount",),
 }
 
 # Models whose __str__ embeds an amount, so the figure would otherwise show up
@@ -110,6 +114,15 @@ MASKED_LABELS = {
     ),
     "sales.PurchaseInvoice": (
         lambda obj: f"{obj.id}-{obj.invoice_number}-{MASK}-{obj.status}"
+    ),
+    "services.ServicePurchaseInvoice": (
+        lambda obj: f"{obj.id}-{obj.invoice_number}-{MASK}-{obj.status}"
+    ),
+    "services.ServicePurchaseLine": (
+        lambda obj: f"{obj.invoice_id}-{obj.job_id}-{obj.quantity}x{MASK}"
+    ),
+    "services.WorkerRate": (
+        lambda obj: f"{obj.worker_id}-{obj.job_id}-{MASK}@{obj.effective_from}"
     ),
     "accounts.Transaction": (
         lambda obj: f"{obj.id}-{obj.type}-{MASK}-{obj.status}"

@@ -175,6 +175,11 @@ class InventoryCostEntry(models.Model):
         # it would have moved, so the history still ends on the stock figure.
         # In (+) at the purchase's cost or the average; out (-) at the average.
         ('adjustment', 'Stock adjusted'),
+        # A service invoice line's cost added to the whole row, no units
+        # (Services plan, P2; plugged in by the services app). unit_cost is
+        # the amount added, none when nothing was in stock to add it to;
+        # previous_cost the average before.
+        ('service', 'Cost added'),
     ]
 
     business = models.ForeignKey(Business, models.CASCADE)
@@ -203,6 +208,10 @@ class InventoryCostEntry(models.Model):
         'sales.PurchaseInvoiceItem', models.SET_NULL, null=True, blank=True, related_name='+')
     sales_invoice_item = models.ForeignKey(
         'sales.SalesInvoiceItem', models.SET_NULL, null=True, blank=True, related_name='+')
+    # The document a plugged-in row came from (a 'service' row's service
+    # invoice), by id, so the screen can open it. No foreign key: inventory
+    # does not depend on the app that plugs in.
+    source_id = models.PositiveIntegerField(null=True, blank=True)
     # The invoice number, kept when the invoice is gone.
     reference = models.CharField(max_length=256, blank=True, default='')
     created_by = models.ForeignKey(

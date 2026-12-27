@@ -45,7 +45,10 @@ def role_label(txn_type, person):
     label = {'customer': None, 'supplier': None}
     if txn_type in Transaction.PERSON_PAYMENT_TYPES:
         for kind in role_on(TYPES[txn_type].side):
-            label[kind] = role_of(person, kind)
+            # PartyPayment has a link for these two roles only; a worker
+            # is reached through the person.
+            if kind in label:
+                label[kind] = role_of(person, kind)
     return label
 
 
