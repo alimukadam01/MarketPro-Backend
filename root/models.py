@@ -175,13 +175,17 @@ class InvoiceSettings(models.Model):
 class InvoiceTerms(models.Model):
     """One version of a business's terms and conditions. An invoice prints the
     version with the latest `applies_from` on or before its date_issued
-    (Karachi date); see root/business_settings.py. Empty text means "no terms
-    from this date"."""
+    (Karachi date); see root/business_settings.py. `text` is the English
+    terms, `text_ur` the Urdu ones (owner, 2026-12-28: the invoice prints Urdu
+    on the left half, English on the right; one alone takes the full width).
+    Both empty means "no terms from this date"."""
     business = models.ForeignKey(
         Business, models.CASCADE, related_name='invoice_terms')
     applies_from = models.DateField()
     text = models.TextField(blank=True, default='',
                             max_length=MAX_TERMS_LENGTH)
+    text_ur = models.TextField(blank=True, default='',
+                               max_length=MAX_TERMS_LENGTH)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     created_by = models.ForeignKey(
@@ -283,10 +287,6 @@ class EmployeeAccess(models.Model):
         "targets",
         # Jobs, worker rates and service invoices (Services plan, Q11).
         "services",
-        # The Business settings page (details, invoice look, terms). Only
-        # view and edit mean anything; no BusinessConfig field, so owners
-        # always have it and employees only when ticked.
-        "business_settings",
     ]
 
     employee = models.OneToOneField(

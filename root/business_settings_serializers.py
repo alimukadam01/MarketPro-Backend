@@ -63,6 +63,8 @@ class BusinessSettingsSerializer(serializers.Serializer):
             'phone': business.phone,
             'address': business.address or '',
             'has_logo': bool(business.logo),
+            # shown on the page as "<file name> added" in place of the picture
+            'logo_name': os.path.basename(business.logo.name) if business.logo else '',
             # drawn by the live preview the same way as by the PDF
             'logo_data': logo_data_uri(business),
             'brand_color': settings_row.brand_color,
@@ -136,7 +138,7 @@ class InvoiceTermsSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = InvoiceTerms
-        fields = ['id', 'applies_from', 'end', 'text', 'created_at', 'created_by',
+        fields = ['id', 'applies_from', 'end', 'text', 'text_ur', 'created_at', 'created_by',
                   'updated_at', 'updated_by']
         read_only_fields = ['created_at', 'updated_at']
         # the business-and-date rule is checked in validate() with a plain message
@@ -151,6 +153,13 @@ class InvoiceTermsSerializer(serializers.ModelSerializer):
         if len(value) > MAX_TERMS_LENGTH:
             raise serializers.ValidationError(
                 f'Terms can be at most {MAX_TERMS_LENGTH:,} characters.')
+        return value
+
+    def validate_text_ur(self, value):
+        value = (value or '').strip()
+        if len(value) > MAX_TERMS_LENGTH:
+            raise serializers.ValidationError(
+                f'Urdu terms can be at most {MAX_TERMS_LENGTH:,} characters.')
         return value
 
     def validate(self, attrs):

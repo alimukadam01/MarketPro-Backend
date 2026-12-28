@@ -5,6 +5,7 @@ The business's invoice look and terms. Presentation only: these tests also
 prove that nothing about an invoice is written or changed (ground rule 0.1).
 """
 import datetime
+import os
 import tempfile
 from datetime import date
 from io import BytesIO
@@ -148,6 +149,7 @@ class BrandingTests(BusinessFixture, TestCase):
         branding = branding_for(self.invoice(karachi(2026, 8, 1)))
         self.assertEqual(branding, {
             'brand_color': '#7C3AED', 'show_logo': True, 'logo_data': None, 'terms': '',
+            'terms_ur': '',
         })
         # printing does not create the settings row
         self.assertFalse(InvoiceSettings.objects.filter(business=self.business).exists())
@@ -160,6 +162,19 @@ class BrandingTests(BusinessFixture, TestCase):
             pk=self.invoice(karachi(2026, 8, 1)).pk))
         self.assertEqual((branding['brand_color'], branding['show_logo'], branding['terms']),
                          ('#0F766E', False, 'No returns.'))
+        self.assertEqual(branding['terms_ur'], '')
+
+    def test_urdu_terms_print_beside_the_english(self):
+        """Owner, 2026-12-28: each version may carry Urdu terms too; the
+        invoice's date picks the version for both languages."""
+        InvoiceTerms.objects.create(business=self.business, applies_from=date(2025, 1, 1),
+                                    text='No returns.', text_ur='واپسی نہیں ہوگی۔')
+        InvoiceTerms.objects.create(business=self.business, applies_from=date(2026, 9, 1),
+                                    text='', text_ur='صرف اردو۔')
+        early = branding_for(self.invoice(karachi(2026, 8, 1)))
+        late = branding_for(self.invoice(karachi(2026, 9, 2)))
+        self.assertEqual((early['terms'], early['terms_ur']), ('No returns.', 'واپسی نہیں ہوگی۔'))
+        self.assertEqual((late['terms'], late['terms_ur']), ('', 'صرف اردو۔'))
 
     def test_contrast(self):
         self.assertAlmostEqual(contrast_ratio('#FFFFFF'), 1.0)
@@ -233,20 +248,21 @@ class SettingsAPITests(BusinessFixture, TestCase):
                          ('Urban Paints & Co', '0321', 'Shop 4'))
         self.assertEqual((settings_row.brand_color, settings_row.show_logo), ('#0F766E', False))
 
-    def test_employee_access_follows_the_ticks(self):
-        self.assertEqual(self.as_(self.editor).patch(
-            '/business-settings/', {'address': 'Shop 9'}, format='json').status_code, 200)
-        viewer = self.as_(self.viewer)
-        got = viewer.get('/business-settings/')
-        self.assertEqual((got.status_code, got.data['can_edit']), (200, False))
-        self.assertEqual(viewer.patch('/business-settings/', {'address': 'x'},
-                                      format='json').status_code, 403)
-        self.assertEqual(viewer.post('/business-settings/terms/', {
-            'applies_from': '2026-01-01', 'text': 'x'}, format='json').status_code, 403)
-        for user in (self.nobody, self.backlog):
+    def test_only_the_owner_gets_in(self):
+        # Owner only (2026-12-28): an employee is refused even when an old
+        # permissions row still says business_settings view/edit.
+        for user in (self.editor, self.viewer, self.nobody, self.backlog):
             with self.subTest(user=user.email):
-                self.assertEqual(self.as_(user).get('/business-settings/').status_code, 403)
-                self.assertEqual(self.as_(user).get('/business-settings/terms/').status_code, 403)
+                client = self.as_(user)
+                self.assertEqual(client.get('/business-settings/').status_code, 403)
+                self.assertEqual(client.patch('/business-settings/', {'address': 'x'},
+                                              format='json').status_code, 403)
+                self.assertEqual(client.get('/business-settings/terms/').status_code, 403)
+                self.assertEqual(client.post('/business-settings/terms/', {
+                    'applies_from': '2026-01-01', 'text': 'x'}, format='json').status_code, 403)
+                self.assertEqual(client.get('/business-settings/terms/impact/',
+                                            {'applies_from': '2026-01-01'}).status_code, 403)
+        self.assertNotIn('business_settings', EmployeeAccess.all_modules)
 
     def test_each_business_sees_only_its_own(self):
         self.version(date(2025, 1, 1), 'Ours.')
@@ -279,11 +295,15 @@ class SettingsAPITests(BusinessFixture, TestCase):
                                format='multipart')
         self.assertEqual(response.status_code, 200, response.content)
         self.assertTrue(response.data['logo_data'].startswith('data:image/png;base64,'))
+        # the page shows "<file name> added"; the name is the stored file's own
         self.business.refresh_from_db()
+        self.assertEqual(response.data['logo_name'], os.path.basename(self.business.logo.name))
+        self.assertTrue(response.data['logo_name'].endswith('.png'))
         with Image.open(self.business.logo.open('rb')) as stored:
             self.assertEqual(stored.size, (600, 133))
         response = owner.patch('/business-settings/', {'remove_logo': True}, format='json')
-        self.assertEqual((response.data['has_logo'], response.data['logo_data']), (False, None))
+        self.assertEqual((response.data['has_logo'], response.data['logo_data'], response.data['logo_name']),
+                         (False, None, ''))
 
     def test_a_big_logo_is_refused(self):
         big = SimpleUploadedFile('logo.png', b'0' * (2 * 1024 * 1024 + 1),
@@ -313,6 +333,16 @@ class SettingsAPITests(BusinessFixture, TestCase):
         too_long = owner.post('/business-settings/terms/', {
             'applies_from': '2027-01-01', 'text': 'x' * 1501}, format='json')
         self.assertEqual(too_long.status_code, 400)
+        too_long_ur = owner.post('/business-settings/terms/', {
+            'applies_from': '2027-01-01', 'text_ur': 'ا' * 1501}, format='json')
+        self.assertEqual(too_long_ur.status_code, 400)
+        urdu = owner.post('/business-settings/terms/', {
+            'applies_from': '2027-02-01', 'text': 'Returns within 7 days.',
+            'text_ur': '  ۷ دن میں واپسی۔  '}, format='json')
+        self.assertEqual(urdu.status_code, 201, urdu.content)
+        self.assertEqual(urdu.data['text_ur'], '۷ دن میں واپسی۔')
+        self.assertEqual(owner.delete(
+            f"/business-settings/terms/{urdu.data['id']}/").status_code, 204)
         moved_onto = owner.patch(f"/business-settings/terms/{later.data['id']}/", {
             'applies_from': '2025-01-01'}, format='json')
         self.assertEqual(moved_onto.status_code, 400)
@@ -336,18 +366,22 @@ class SettingsAPITests(BusinessFixture, TestCase):
                          ('2026-06-01', '2026-06-30', 1))
         self.assertEqual(owner.get('/business-settings/terms/impact/?applies_from=bad').status_code, 400)
         self.assertEqual(self.as_(self.viewer).get(
-            '/business-settings/terms/impact/?applies_from=2026-06-01').status_code, 200)
+            '/business-settings/terms/impact/?applies_from=2026-06-01').status_code, 403)
 
 
 # -- Ground rule (plan 0.1): the feature writes nothing to an invoice and
 # changes nothing the print data already sent. --------------------------------
 
+ADDED_KEYS = {'branding', 'paid_by'}
+
+
 class PrintDataBeforeTheFeature(GenerateInvoiceSerializer):
     """GenerateInvoiceSerializer exactly as it was: the same class without
-    `branding`."""
+    the two keys the feature adds, `branding` and `paid_by`."""
 
     class Meta(GenerateInvoiceSerializer.Meta):
-        fields = [f for f in GenerateInvoiceSerializer.Meta.fields if f != 'branding']
+        fields = [f for f in GenerateInvoiceSerializer.Meta.fields
+                  if f not in ADDED_KEYS]
 
 
 @local_files
@@ -420,8 +454,9 @@ class GroundRuleTests(ReturnsFixture):
         for invoice in self.invoices:
             with self.subTest(invoice=invoice.invoice_number):
                 now = self.print_data(invoice)
-                self.assertEqual(set(now) - set(before[invoice.id]), {'branding'})
-                now.pop('branding')
+                self.assertEqual(set(now) - set(before[invoice.id]), ADDED_KEYS)
+                for key in ADDED_KEYS:
+                    now.pop(key)
                 self.assertEqual(now, before[invoice.id])
 
     def test_with_everything_set_the_invoice_data_is_unchanged(self):
@@ -432,8 +467,9 @@ class GroundRuleTests(ReturnsFixture):
         for invoice in self.invoices:
             with self.subTest(invoice=invoice.invoice_number):
                 now = self.print_data(invoice)
-                self.assertEqual(set(now) - set(before[invoice.id]), {'branding'})
-                now.pop('branding')
+                self.assertEqual(set(now) - set(before[invoice.id]), ADDED_KEYS)
+                for key in ADDED_KEYS:
+                    now.pop(key)
                 self.assertTrue(now['business'].pop('logo'))
                 self.assertIsNone(before[invoice.id]['business'].pop('logo'))
                 self.assertEqual(now, before[invoice.id])
@@ -446,6 +482,36 @@ class GroundRuleTests(ReturnsFixture):
         self.assertEqual((early['terms'], late['terms']), ("Old terms.", "New terms."))
         self.assertEqual((late['brand_color'], late['show_logo']), ('#0F766E', True))
         self.assertTrue(late['logo_data'].startswith('data:image/png;base64,'))
+
+    def test_paid_by_adds_up_to_amount_paid(self):
+        """Owner, 2026-12-28: show how the invoice was paid. Cleared payments
+        by method (and account when its name says more), returns, and
+        nothing for a cheque that has not cleared."""
+        from accounts.models import MoneyAccount
+        paid = self.invoices[5]
+        bank = MoneyAccount.objects.create(
+            business=self.business, name='Meezan Bank', type='bank')
+        by_bank = SalesReceipt.objects.create(sales_invoice=paid, amount=700)
+        by_bank.transaction_record.__class__.objects.filter(
+            pk=by_bank.transaction_record.pk).update(
+            payment_method='bank_transfer', account=bank)
+        pending = SalesReceipt.objects.create(sales_invoice=paid, amount=300)
+        pending.transaction_record.__class__.objects.filter(
+            pk=pending.transaction_record.pk).update(
+            payment_method='cheque', status='PEN')
+
+        data = self.print_data(paid)
+        self.assertEqual(data['paid_by'], [
+            {'label': 'Cash', 'amount': 1500.0},
+            {'label': 'Bank Transfer (Meezan Bank)', 'amount': 700.0},
+        ])
+        returned = self.print_data(self.invoices[6])['paid_by']
+        self.assertEqual([row['label'] for row in returned], ['Returned items'])
+        for invoice in self.invoices:
+            with self.subTest(invoice=invoice.invoice_number):
+                data = self.print_data(invoice)
+                self.assertAlmostEqual(
+                    sum(row['amount'] for row in data['paid_by']), data['amount_paid'])
 
     def test_no_setting_writes_to_sales(self):
         before = self.sales_rows()

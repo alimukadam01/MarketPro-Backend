@@ -189,4 +189,42 @@ def branding_for(invoice):
         'show_logo': show_logo,
         'logo_data': logo_data_uri(business) if show_logo else None,
         'terms': terms.text if terms and terms.text else '',
+        'terms_ur': terms.text_ur if terms and terms.text_ur else '',
     }
+
+def paid_by(invoice):
+    """How the invoice's Amount Paid came in, for the printed invoice (owner,
+    2026-12-28: "show payment method too in invoice"). Reads only, and the
+    amounts add up to amount_paid, piece by piece:
+
+    - its own cleared payments, by payment method (plus the money account when
+      its name says more, e.g. "Bank Transfer (Meezan Bank)"). A pending or
+      bounced cheque pays nothing off (receipts_paid), so it is left out here;
+    - what its returns credited;
+    - advance or credit the khaata settled onto it (pool_applied).
+    """
+    from accounts.models import Transaction
+    method_labels = dict(Transaction.PAYMENT_METHOD_CHOICES)
+
+    totals = {}
+    receipts = (invoice.payment_receipts
+                .select_related('transaction_record__account')
+                .order_by('created_at', 'id'))
+    for receipt in receipts:
+        transaction = getattr(receipt, 'transaction_record', None)
+        if transaction and transaction.status != 'C':
+            continue
+        method = transaction.payment_method if transaction else None
+        label = method_labels.get(method, method) if method else 'Other'
+        account = transaction.account.name if transaction and transaction.account_id else ''
+        if account and account.strip().lower() != label.lower():
+            label = f'{label} ({account.strip()})'
+        totals[label] = totals.get(label, 0) + (receipt.amount or 0)
+
+    rows = [{'label': label, 'amount': amount}
+            for label, amount in totals.items() if amount]
+    if invoice.returns_credited:
+        rows.append({'label': 'Returned items', 'amount': invoice.returns_credited})
+    if invoice.pool_applied:
+        rows.append({'label': 'Advance / credit', 'amount': invoice.pool_applied})
+    return rows
