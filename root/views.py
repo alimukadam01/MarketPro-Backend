@@ -64,6 +64,10 @@ class UnitViewSet(ReadOnlyModelViewSet):
 class BusinessViewSet(ModelViewSet):
     # Login reads the user's business; data entry may do that and no more.
     allow_backlog_role = {'list:GET', 'retrieve:GET'}
+    # Read, create and activate only. A business's details are edited on the
+    # Business settings page (/business-settings/), which checks permissions;
+    # PUT/PATCH/DELETE here were open to the owner with no checks.
+    http_method_names = ['get', 'post', 'head', 'options']
 
     def get_queryset(self):
 

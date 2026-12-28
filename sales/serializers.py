@@ -1703,14 +1703,23 @@ class GenerateInvoiceSerializer(serializers.ModelSerializer):
     customer = SimpleCustomerSerializer()
     invoice_items = BasicSalesInvoiceItemSerializer(many=True)
     amount_paid = serializers.FloatField(read_only=True)
+    # The business's invoice look and the terms for this invoice's date
+    # (plans/invoice-personalization.md). Only added: every field above is
+    # sent exactly as before, and nothing about the invoice is written.
+    branding = serializers.SerializerMethodField()
 
     class Meta:
         model = SalesInvoice
         fields = [
             'id', 'created_at', 'date_issued', 'business', 'customer',
             'invoice_number', 'invoice_items', 'discount', 'tax', 'sub_total',
-            'extra_charges', 'extra_charges_total', 'total', 'amount_paid'
+            'extra_charges', 'extra_charges_total', 'total', 'amount_paid',
+            'branding',
         ]
+
+    def get_branding(self, invoice):
+        from root.business_settings import branding_for
+        return branding_for(invoice)
 
 
 class PurchaseQuotationItemSerializer(BaseItemSerializer):
