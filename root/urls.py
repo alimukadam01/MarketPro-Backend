@@ -10,8 +10,10 @@ from .views import (
     EmployeeViewSet, EmployeePermissionsViewSet,
 )
 from .people_views import PersonViewSet
+from .business_settings_views import BusinessSettingsView, InvoiceTermsViewSet
 
 router = DefaultRouter()
+router.register('business-settings/terms', InvoiceTermsViewSet, basename='business-settings-terms')
 router.register('business', BusinessViewSet, basename='business')
 router.register('products', ProductViewSet, basename='products')
 router.register('cities', CityViewSet)
@@ -48,4 +50,5 @@ urlpatterns = [
     path('search/', MultiModelSearchView.as_view()),
     path('global-search/', GlobalSearchView.as_view()),
     path('test-email/', EmailTestingView.as_view()),
+    path('business-settings/', BusinessSettingsView.as_view()),
 ] + router.urls + products_router.urls + business_router.urls + employees_router.urls

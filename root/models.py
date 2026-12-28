@@ -148,6 +148,65 @@ class Business(models.Model):
         return f"{ self.name }"
 
 
+DEFAULT_BRAND_COLOR = '#7C3AED'
+MAX_TERMS_LENGTH = 1500
+
+
+class InvoiceSettings(models.Model):
+    """How a business's invoice PDF looks. Presentation only: nothing here is
+    written to an invoice, and the PDF works out what to show when printed.
+    Created with each new business, and lazily for older ones (`for_business`).
+    """
+    business = models.OneToOneField(
+        Business, models.CASCADE, related_name='invoice_settings')
+    brand_color = models.CharField(max_length=7, default=DEFAULT_BRAND_COLOR)
+    show_logo = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def for_business(cls, business):
+        settings_row, _ = cls.objects.get_or_create(business=business)
+        return settings_row
+
+    def __str__(self):
+        return f"Invoice settings for {self.business.name}"
+
+
+class InvoiceTerms(models.Model):
+    """One version of a business's terms and conditions. An invoice prints the
+    version with the latest `applies_from` on or before its date_issued
+    (Karachi date); see root/business_settings.py. `text` is the English
+    terms, `text_ur` the Urdu ones (owner, 2026-12-28: the invoice prints Urdu
+    on the left half, English on the right; one alone takes the full width).
+    Both empty means "no terms from this date"."""
+    business = models.ForeignKey(
+        Business, models.CASCADE, related_name='invoice_terms')
+    applies_from = models.DateField()
+    text = models.TextField(blank=True, default='',
+                            max_length=MAX_TERMS_LENGTH)
+    text_ur = models.TextField(blank=True, default='',
+                               max_length=MAX_TERMS_LENGTH)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, models.SET_NULL, null=True, blank=True,
+        related_name='+')
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, models.SET_NULL, null=True, blank=True,
+        related_name='+')
+
+    class Meta:
+        ordering = ['applies_from']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['business', 'applies_from'],
+                name='invoice_terms_one_per_day'),
+        ]
+
+    def __str__(self):
+        return f"Terms from {self.applies_from} for {self.business.name}"
+
+
 class Employee(models.Model):
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='emp_records')
