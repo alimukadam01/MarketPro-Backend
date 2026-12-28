@@ -60,6 +60,8 @@ def cost_entry_row(entry):
         'reference': entry_reference(entry),
         'purchase_invoice': getattr(entry.purchase_invoice_item, 'purchase_invoice_id', None),
         'sales_invoice': getattr(entry.sales_invoice_item, 'sales_invoice_id', None),
+        # A plugged-in row's document: a 'service' row's service invoice.
+        'source_id': entry.source_id,
         'by': (user.get_full_name() or user.username) if user else None,
     }
 
@@ -336,12 +338,14 @@ class InventoryItemsViewSet(ModelViewSet):
                     "product": variant,
                     "available_quantity": max(stock[variant.id].quantity_on_hand, 0) if variant.id in stock else 0,
                     "unit_price": stock[variant.id].unit_price if variant.id in stock else None,
+                    "stock_counted_at": stock[variant.id].stock_counted_at if variant.id in stock else None,
                 } for variant in variants]
             else:
                 available_products = [{
                     "product": item.product,
                     "available_quantity": item.quantity_on_hand,
-                    "unit_price": item.unit_price
+                    "unit_price": item.unit_price,
+                    "stock_counted_at": item.stock_counted_at,
                 } for item in rows.filter(quantity_on_hand__gt=0)]
 
             serializer = AvailableProductSerializer(available_products, many=True)

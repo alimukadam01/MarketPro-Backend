@@ -2,7 +2,7 @@ from django.apps import AppConfig, apps
 
 # The project's own apps. Their models are audited; Django's and the
 # libraries' are not.
-AUDITED_APPS = ('core', 'root', 'inventory', 'sales', 'projects', 'backlog', 'accounts', 'targets')
+AUDITED_APPS = ('core', 'root', 'inventory', 'sales', 'projects', 'backlog', 'accounts', 'targets', 'services')
 
 
 class AuditConfig(AppConfig):

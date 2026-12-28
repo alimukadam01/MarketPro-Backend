@@ -1432,6 +1432,10 @@ class StockRowRequiredTests(BacklogFixture):
         self.assertEqual(found['Weather Emulsion (Primer X)']['stock_row'], 'none')
         self.assertEqual(found['Weather Emulsion (Off White)']['stock_row'], 'uncounted')
         self.assertNotIn('stock_row', found['Weather Emulsion (Sweet White)'])
+        # A counted item says the day of its count (register BD5).
+        counted = InventoryItem.objects.get(business=self.business, product__name='Sweet White')
+        self.assertEqual(found['Weather Emulsion (Sweet White)'].get('counted_at'),
+                         local_day(counted.stock_counted_at).isoformat() if counted.stock_counted_at else None)
         # Never a figure.
         self.assertNotIn('50', str(found))
         # A stock page's picker says nothing about it: a stock line makes the row.

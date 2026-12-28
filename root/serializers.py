@@ -59,7 +59,7 @@ class BusinessConfigSerializer(serializers.ModelSerializer):
             'id', 'business',
             'sales', 'purchases', 'projects',
             'inventory', 'returned_items', 'quotations', 'accounting',
-            'targets',
+            'targets', 'services',
         ]
 
 
@@ -70,7 +70,7 @@ class SimpleBusinessConfigSerializer(serializers.ModelSerializer):
         fields = [
             'sales', 'purchases', 'projects',
             'inventory', 'returned_items', 'quotations', 'accounting',
-            'targets',
+            'targets', 'services',
         ]
 
 
@@ -81,7 +81,7 @@ class BusinessConfigCreateSerializer(serializers.ModelSerializer):
         fields = [
             'sales', 'purchases', 'projects',
             'inventory', 'returned_items', 'quotations', 'accounting',
-            'targets',
+            'targets', 'services',
         ]
 
     def create(self, validated_data):
@@ -98,7 +98,7 @@ class BusinessConfigUpdateSerializer(serializers.ModelSerializer):
         fields = [
             'sales', 'purchases', 'projects',
             'inventory', 'returned_items', 'quotations', 'accounting',
-            'targets',
+            'targets', 'services',
         ]
 
     def update(self, instance, validated_data):
@@ -713,7 +713,7 @@ class PersonWriteSerializer(serializers.ModelSerializer):
     city = serializers.PrimaryKeyRelatedField(
         queryset=City.objects.all(), required=False, allow_null=True)
     roles = serializers.ListField(
-        child=serializers.ChoiceField(choices=['customer', 'supplier']),
+        child=serializers.ChoiceField(choices=['customer', 'supplier', 'worker']),
         required=False, write_only=True)
     opening_balances = serializers.DictField(
         child=OpeningBalanceSerializer(allow_null=True), required=False, write_only=True)
@@ -743,7 +743,8 @@ class PersonWriteSerializer(serializers.ModelSerializer):
         business_id = self.context['business_id']
         with transaction.atomic():
             person = Person.objects.create(business_id=business_id, **validated_data)
-            for kind, model in (('customer', Customer), ('supplier', Supplier)):
+            from .people import ROLES
+            for kind, model in ROLES.items():
                 if kind in roles:
                     model.objects.create(business_id=business_id, person=person)
             for side in ('receivable', 'payable'):

@@ -62,12 +62,22 @@ SOURCES = (
         receipt_label='Payment made', receipt_model_label='sales.PurchaseReceipt',
         receipt_link='purchase_invoice', document_payment='purchase_payment',
     ),
+    # What the business owes a worker for a job (Services plan, Phase I).
+    # Only a Completed one is a debt; its own payments are ServicePurchaseReceipts.
+    Source(
+        name='service_purchase_invoice', side=PAYABLE,
+        model_label='services.ServicePurchaseInvoice',
+        role='worker', prefix='w', label='Service invoice',
+        receipt_label='Payment made', receipt_model_label='services.ServicePurchaseReceipt',
+        receipt_link='invoice', document_payment='service_purchase_payment',
+    ),
 )
 
 # The roles a person can hold. Each role model carries KIND, LABEL and SIDE.
 ROLES = {
     'customer': 'root.Customer',
     'supplier': 'root.Supplier',
+    'worker': 'root.Worker',
 }
 
 

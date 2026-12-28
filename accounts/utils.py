@@ -1299,6 +1299,9 @@ def daily_summary(business_id, day, date_to=None):
                 + totals.get('purchase_payment', 0)
             ),
             'salaries': totals.get('salary_payment', 0) + salary_expenses,
+            # Money paid on service invoices, to workers (Services plan, P11).
+            # A Payment Made to a worker is on account, with the others above.
+            'service_payments': totals.get('service_purchase_payment', 0),
             'drawings': totals.get('owner_drawings', 0),
             # Loans repaid, and money lent out.
             'loans': (totals.get('loan_repayment', 0)
@@ -1425,13 +1428,21 @@ def profit_estimate(business_id, date_from, date_to):
     supplier_credits = (by_type.get('supplier_credit_note', 0)
                         - by_type.get('supplier_debit_note', 0))
 
+    # Service invoice lines that add to no stock, on the invoice date
+    # (Services plan, P1, P11). A line that adds to stock reaches profit
+    # through the cost of what is sold.
+    from services.reports import service_expenses as _service_expenses
+    service_expenses = _service_expenses(business_id, date_from, date_to)
+
     return {
         # After sales returns; sales_returns says how much they took off.
         'revenue': round(revenue),
         'sales_returns': round(sales_returns),
         'cost_of_goods_sold': round(cogs),
         'expenses': round(expenses + salaries),
+        'service_expenses': round(service_expenses),
         'supplier_credits': round(supplier_credits),
         'sales_tax': round(sales_tax),
-        'profit': round(revenue - cogs - expenses - salaries + supplier_credits),
+        'profit': round(revenue - cogs - expenses - salaries - service_expenses
+                        + supplier_credits),
     }

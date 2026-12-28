@@ -8,7 +8,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('root', '0032_party_role'),
+        ('root', '0033_worker_and_services_switch'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

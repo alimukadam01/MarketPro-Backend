@@ -903,10 +903,11 @@ class SalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerializer):
             'id', 'sales_invoice', 'product', 'unit_price', 'quantity', 'returned_quantity', 'net_quantity',
             'track_code', 'notes', 'quantity_received', 'is_deducted', 'is_returned',
             'discount', 'extra_fields', 'extra_fields_display', 'line_total',
-            'returnable_quantity', 'unit_value',
+            'returnable_quantity', 'unit_value', 'stock_skipped',
         ]
         # Set when the line is created, never edited in place (sales/lines.py).
-        read_only_fields = ['discount', 'extra_fields']
+        # stock_skipped: held back by the stock count (sales/stock_rule.py).
+        read_only_fields = ['discount', 'extra_fields', 'stock_skipped']
 
     def update(self, instance, validated_data):
 
@@ -934,8 +935,11 @@ class SimpleSalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerial
             # and the price a return from this line takes (after discounts,
             # without tax), shown on the Create Returned Item form.
             'returnable_quantity', 'unit_value',
+            # Held back by the stock count: the Update screen won't let a new
+            # date take it out of stock below 0 (register BD4).
+            'stock_skipped',
         ]
-        read_only_fields = ['discount', 'extra_fields']
+        read_only_fields = ['discount', 'extra_fields', 'stock_skipped']
 
 
 class BasicSalesInvoiceItemSerializer(LineDisplayMixin, serializers.ModelSerializer):

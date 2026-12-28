@@ -14,6 +14,7 @@ from inventory.models import InventoryItem
 from projects.models import Project
 from root.models import City, Customer, Location, Product, ProductVariant, ProductVariantType, Supplier, Unit
 
+from root.moments import local_day
 from root.serializers import asked_fields
 from .outputs import variant_label
 
@@ -72,6 +73,11 @@ def variants(business, query, with_stock=False, limit=LIMIT, with_rows=False):
                 row['stock_row'] = 'none'
             elif counted[row['id']] is None:
                 row['stock_row'] = 'uncounted'
+            else:
+                # The day of the count, not a figure: a sales bill dated
+                # before it moves no stock, so it may take an item that has
+                # run out (register BD1-BD5).
+                row['counted_at'] = local_day(counted[row['id']]).isoformat()
     return found
 
 

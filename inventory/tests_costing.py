@@ -205,6 +205,18 @@ class StockCountTests(CostFixture):
         self.assertEqual(self.stock().quantity, 20)
         self.assertEqual(self.stock().unit_cost, 150)
 
+    def test_a_sale_held_back_by_a_count_says_so(self):
+        """The Update screen reads stock_skipped to know a new date would
+        take the line's stock out (register BD4)."""
+        self.buy("2026-01-10", 10, 100)
+        self.edit_item(quantity=0, stock_counted_at="2026-02-01")
+        back_dated = self.sell("2026-01-20", 3)
+        after = self.sell("2026-02-02", 1)
+        flags = {invoice.id: self.client.get(f"/sales-invoices/{invoice.id}/").json()["invoice_items"][0]["stock_skipped"]
+                 for invoice in (back_dated, after)}
+        self.assertEqual(flags, {back_dated.id: True, after.id: False})
+        self.assertEqual(self.stock().quantity, -1)
+
 
 class CostEditTests(CostFixture):
 
